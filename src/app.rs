@@ -4254,6 +4254,42 @@ mod port_tests {
 /// workflow files, so they survive the migration unchanged.
 #[cfg(test)]
 mod invariant_tests {
+    /// Windows takes the title-bar, taskbar and Explorer icon from the PE
+    /// resources, so the icon file and the build script that embeds it are
+    /// both part of the interface.
+    #[test]
+    fn the_windows_icon_is_checked_in() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let icon = std::fs::read(format!("{root}/packaging/icons/xcom.ico"))
+            .expect("packaging/icons/xcom.ico is checked in");
+        assert_eq!(&icon[..4], &[0, 0, 1, 0], "not an ICO file");
+        let count = u16::from_le_bytes([icon[4], icon[5]]) as usize;
+        let sizes: Vec<u32> = (0..count)
+            .map(|index| u32::from(icon[6 + index * 16]))
+            // A zero dimension means 256 in the ICO format.
+            .map(|width| if width == 0 { 256 } else { width })
+            .collect();
+        for wanted in [16, 32, 48, 256] {
+            assert!(
+                sizes.contains(&wanted),
+                "xcom.ico must carry a {wanted}px frame, has {sizes:?}"
+            );
+        }
+
+        let build =
+            std::fs::read_to_string(format!("{root}/build.rs")).expect("build.rs is readable");
+        assert!(
+            build.contains("xcom.ico"),
+            "build.rs must embed the icon on Windows"
+        );
+        let manifest =
+            std::fs::read_to_string(format!("{root}/Cargo.toml")).expect("Cargo.toml is readable");
+        assert!(
+            manifest.contains("embed-resource"),
+            "embedding the icon needs the build dependency"
+        );
+    }
+
     #[test]
     fn rust_version_requirement_is_1_100_0() {
         let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))

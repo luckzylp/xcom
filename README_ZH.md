@@ -287,6 +287,15 @@ Dock 会一直停留在"正在启动"状态直到该承诺超时 —— 表现�
 python3 packaging/make-icons.py
 ```
 
+Windows 上可执行文件同样带这个图标：`packaging/make-ico.py` 用这些 PNG 合成
+`packaging/icons/xcom.ico`（16–256px），`build.rs` 再把它连同版本信息嵌入 PE 资源。
+GPUI 的 Windows 后端正是从可执行文件的资源 ID 1 里取图标用于标题栏、任务栏和资源管理器，
+没有这个资源的构建就会显示系统默认的程序图标：
+
+```bash
+python3 packaging/make-ico.py
+```
+
 `packaging/xcom.desktop` 是一份**逐键注释的模板**，可直接改用：
 
 - 修改后用 Debian 自带的校验器确认，**它必须没有任何输出**：

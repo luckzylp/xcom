@@ -8967,11 +8967,12 @@ dependencies = [
 
 [[package]]
 name = "xcom"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "chardetng",
  "chrono",
  "crossbeam-channel",
+ "embed-resource",
  "encoding_rs",
  "env_logger",
  "fontdb 0.24.0",

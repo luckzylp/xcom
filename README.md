@@ -256,6 +256,16 @@ Icons are drawn at each size individually by `packaging/make-icons.py` (rather t
 python3 packaging/make-icons.py
 ```
 
+On Windows the executable carries the same badge: `packaging/make-ico.py` composes
+`packaging/icons/xcom.ico` from those PNGs (16–256 px), and `build.rs` embeds it into
+the PE resources together with a version block. GPUI's Windows backend reads icon
+resource ID 1 out of the executable for the title bar, the taskbar and Explorer, so a
+build without that resource shows the generic application icon:
+
+```bash
+python3 packaging/make-ico.py
+```
+
 `packaging/xcom.desktop` is a **key-by-key annotated template** you can adapt directly:
 
 - After editing, validate with Debian's built-in validator — **it must produce no output**:

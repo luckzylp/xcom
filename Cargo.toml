@@ -1,6 +1,6 @@
 [package]
 name = "xcom"
-version = "0.11.2"
+version = "0.11.3"
 edition = "2024"
 rust-version = "1.100.0"
 description = "ATK-XCOM 风格串口调试助手 — 跨平台串口工具 (Rust + gpui-kit)"
@@ -30,6 +30,12 @@ chrono = "0.4"
 fontdb = "0.24"
 log = "0.4"
 env_logger = "0.11"
+
+[build-dependencies]
+# Compiles packaging/icons/xcom.ico into the executable: Windows takes the
+# title-bar, taskbar and Explorer icon from the PE resource table.  A no-op on
+# the other targets.
+embed-resource = "3"
 
 [dev-dependencies]
 # UI integration tests render real gpui-kit components in headless windows.
