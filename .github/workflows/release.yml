@@ -227,5 +227,10 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
+          # A manual dispatch has no tag yet: point the one it creates at the
+          # commit that was actually built.  Without this the action falls back
+          # to the default branch tip, which is how an older release tagged a
+          # different branch's HEAD.  Ignored when the tag already exists.
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: artifacts/*.tar.gz
