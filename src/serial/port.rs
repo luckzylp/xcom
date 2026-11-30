@@ -172,6 +172,10 @@ pub struct PortWatcher {
     /// Whether a list has ever been published.  Until then the empty `latest`
     /// means "not known yet", not "no ports".
     published: bool,
+    /// A test fixture replaces the list and freezes it, so the live watcher
+    /// thread cannot republish over it mid-test.
+    #[cfg(test)]
+    frozen: bool,
 }
 
 impl PortWatcher {
@@ -222,6 +226,8 @@ impl PortWatcher {
             handle: Some(handle),
             latest: Vec::new(),
             published: false,
+            #[cfg(test)]
+            frozen: false,
         }
     }
 
@@ -237,6 +243,7 @@ impl PortWatcher {
     pub fn set_ports(&mut self, ports: Vec<PortDesc>) {
         self.latest = ports;
         self.published = true;
+        self.frozen = true;
     }
 
     /// Latest known port list.
@@ -252,6 +259,10 @@ impl PortWatcher {
 
     /// Absorb any pending update.  Returns `true` when the list changed.
     pub fn poll(&mut self) -> bool {
+        #[cfg(test)]
+        if self.frozen {
+            return false;
+        }
         let mut changed = false;
         loop {
             match self.rx.try_recv() {

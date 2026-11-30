@@ -889,7 +889,13 @@ mod tests {
         // `src/ui/` must go through `tr`.
         let mut offenders = Vec::new();
         for path in source_files() {
-            if !path.to_string_lossy().contains("/ui/") {
+            // Compare path components: matching on "/ui/" made this a no-op
+            // on Windows, where the separator is a backslash.
+            let in_ui_layer = path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|name| name == "ui");
+            if !in_ui_layer {
                 continue;
             }
             let Ok(source) = std::fs::read_to_string(&path) else {

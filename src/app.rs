@@ -2572,18 +2572,14 @@ mod ui_tests {
         .unwrap();
     }
 
-    /// The serial section keeps the egui layout.
-    ///
-    /// Two things carried over from main's `layout_tests`: the refresh button
-    /// shares the port selector's row (rather than taking one of its own), and
-    /// the open button is capped at 168 px and centred 16 px left of the
-    /// section, so it reads as a control instead of a separator.
-    #[gpui_kit::test]
     /// A port remembered from the last session must not be offered once the OS
     /// no longer lists it: it can only fail to open.
     #[gpui_kit::test]
     fn a_remembered_port_is_hidden_when_nothing_is_plugged_in(cx: &mut TestAppContext) {
         let _guard = ui_test_lock();
+        // The label is compared against `tr(...)`, so a parallel i18n test
+        // flipping the process language must not slip between render and check.
+        let _i18n = crate::i18n::test_lock();
         cx.update(gpui_kit::init);
         let mut settings = crate::settings::Settings::default();
         settings.serial.port = "COM4".to_owned();
@@ -2615,6 +2611,12 @@ mod ui_tests {
         .expect("render the window");
     }
 
+    /// The serial section keeps the egui layout.
+    ///
+    /// Two things carried over from main's `layout_tests`: the refresh button
+    /// shares the port selector's row (rather than taking one of its own), and
+    /// the open button is capped at 168 px and centred 16 px left of the
+    /// section, so it reads as a control instead of a separator.
     #[gpui_kit::test]
     fn the_serial_section_matches_the_egui_layout(cx: &mut TestAppContext) {
         let _guard = ui_test_lock();

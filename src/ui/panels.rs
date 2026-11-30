@@ -984,7 +984,7 @@ fn left_panel(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>)
     let dtr = app.settings.serial.dtr;
     let rts = app.settings.serial.rts;
     let summary = app.settings.serial.summary();
-    // egui 的波特率选择器：非标准值显示 "（自定义）" 后缀。
+    // egui 的波特率选择器：非标准值在后面追加上「（自定义）」。
     let baud_label = if crate::serial::config::STANDARD_BAUDS.contains(&app.settings.serial.baud) {
         format!("{}", app.settings.serial.baud)
     } else {
@@ -1630,7 +1630,22 @@ const MULTI_DELETE_W: f32 = 24.0;
 const MULTI_COLUMN_GAP: f32 = 5.0;
 const MULTI_TEXT_MIN: f32 = 32.0;
 /// Header text per column; the last two carry no header.
-const MULTI_HEADERS: [&str; 9] = ["启用", "#", "内容", "备注", "HEX", "新行", "延迟", "", ""];
+///
+/// Translated at use rather than stored, because a `const` cannot call `tr`
+/// and the UI guard rejects Chinese literals that never reach it.
+fn multi_headers() -> [&'static str; 9] {
+    [
+        tr("启用"),
+        "#",
+        tr("内容"),
+        tr("备注"),
+        "HEX",
+        tr("新行"),
+        tr("延迟"),
+        "",
+        "",
+    ]
+}
 const MULTI_ROW_HEIGHT: f32 = 24.0;
 
 /// The narrowest the multi-send table's row can be and still show every
@@ -2017,6 +2032,8 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             None => tr("空闲").to_owned(),
         }));
 
+    let headers = multi_headers();
+
     v_flex()
         .flex_1()
         .min_h(px(0.0))
@@ -2040,13 +2057,13 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
                         .items_center()
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(multi_header_cell(MULTI_HEADERS[0], MULTI_ENABLE_W, cx))
-                        .child(multi_header_cell(MULTI_HEADERS[1], MULTI_INDEX_W, cx))
-                        .child(multi_header_cell_flex(MULTI_HEADERS[2], 62.0, cx))
-                        .child(multi_header_cell_flex(MULTI_HEADERS[3], 38.0, cx))
-                        .child(multi_header_cell(MULTI_HEADERS[4], MULTI_HEX_W, cx))
-                        .child(multi_header_cell(MULTI_HEADERS[5], MULTI_NEWLINE_W, cx))
-                        .child(multi_header_cell(MULTI_HEADERS[6], MULTI_DELAY_W, cx))
+                        .child(multi_header_cell(headers[0], MULTI_ENABLE_W, cx))
+                        .child(multi_header_cell(headers[1], MULTI_INDEX_W, cx))
+                        .child(multi_header_cell_flex(headers[2], 62.0, cx))
+                        .child(multi_header_cell_flex(headers[3], 38.0, cx))
+                        .child(multi_header_cell(headers[4], MULTI_HEX_W, cx))
+                        .child(multi_header_cell(headers[5], MULTI_NEWLINE_W, cx))
+                        .child(multi_header_cell(headers[6], MULTI_DELAY_W, cx))
                         .child(div().w(px(MULTI_SEND_W)).flex_shrink_0())
                         .child(div().w(px(MULTI_DELETE_W)).flex_shrink_0()),
                 )
