@@ -5,15 +5,12 @@
 //! on the left, receive log above the send area in the middle, the multi-send /
 //! protocol panel on the right, and a status bar along the bottom.
 
-use gpui_kit::MouseButton;
-use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::IconName;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::Button,
-    button::ButtonRounded,
     button::ButtonVariants as _,
     checkbox::Checkbox,
     h_flex,
@@ -33,164 +30,31 @@ use crate::app::{Action, Choice, Level, SideTab, XcomApp};
 use crate::i18n::tr;
 use crate::serial::PortDesc;
 
-/// Height of the window header: the menu bar, and on Linux the window
-/// controls, share this one row.
-const HEADER_HEIGHT: f32 = 34.0;
-
-/// Radius of the window's corners on Wayland.
-///
-/// GNOME's compositor does not round a client-decorated window, so the app
-/// draws the corners itself: the component library rounds the frame and the
-/// root surface with the theme's `window.radius`, and the elements that paint
-/// the frame's edges — the header and the status bar — round the corners they
-/// own through [`gpui_kit::component::window_corner_radii`].  The value matches
-/// what GNOME apps draw, so this window sits on the desktop like the rest.
-pub(crate) const WINDOW_CORNER_RADIUS: f32 = 10.0;
-
-/// Whether this session can show transparent window corners.
-///
-/// Only Wayland lets an app leave parts of its surface unpainted and have the
-/// compositor blend what is behind: the frame's rounded corners are exactly
-/// those unpainted pixels.  X11 windows have no alpha to blend with, so they
-/// stay square.
-pub(crate) fn wayland_session() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
-}
-
 /// Compose the window header.
 ///
-/// The window controls share the menu row rather than sitting on a strip of
-/// their own, and they follow the desktop's `button-layout`: many themes put
-/// them on the left, where they are then the first thing in the row.  The
-/// space between the menus and the trailing controls drags the window.
-fn header_bar(
-    app: &mut XcomApp,
-    window: &mut Window,
-    radii: gpui_kit::Corners<Pixels>,
-    cx: &mut Context<XcomApp>,
-) -> AnyElement {
-    let decorated = draws_own_title_bar(window);
-    let (leading, trailing) = if decorated {
-        let maximized = window.is_maximized();
-        let layout = app.button_layout;
-        log::debug!(
-            "header: own title bar, left={:?} right={:?}",
-            layout.left,
-            layout.right
-        );
-        let leading: Vec<AnyElement> = layout
-            .left
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, button)| window_control(button?, index, "left", maximized))
-            .collect();
-        let trailing: Vec<AnyElement> = layout
-            .right
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, button)| window_control(button?, index, "right", maximized))
-            .collect();
-        (leading, trailing)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-
-    // Without a self-drawn title bar the row simply ends after the menus.
-    let middle = if decorated {
-        title_drag(cx)
-    } else {
-        div().flex_1().into_any_element()
-    };
-
-    h_flex()
-        .id("header-bar")
-        .test_support()
-        .w_full()
-        .h(px(HEADER_HEIGHT))
-        .items_center()
-        .flex_shrink_0()
-        .border_b_1()
-        .border_color(if decorated {
-            cx.theme().title_bar_border
-        } else {
-            cx.theme().border
-        })
+/// The library's `TitleBar` owns everything that makes a custom header behave
+/// like a window's title bar: it asks the platform for the desktop's
+/// `button-layout` and draws the window controls on that side, drags the
+/// window from the empty middle (double click zooms, a right click opens the
+/// window menu) and rounds its top corners to the frame's radius.  The
+/// application only puts its menu bar and title inside it.
+fn header_bar(app: &mut XcomApp, cx: &mut Context<XcomApp>) -> AnyElement {
+    gpui_kit::component::TitleBar::new()
+        // The bundled bar paints a gradient; the egui window had a flat one.
         .bg(cx.theme().title_bar)
-        // The header paints the window's top edge, so its own corners carry the
-        // frame's rounding; the row below it only ever meets a straight edge.
-        .rounded_tl(radii.top_left)
-        .rounded_tr(radii.top_right)
-        // The controls sit flush against the window edge the way a headerbar
-        // draws them; the menu group keeps its own inset.
-        .children(leading)
         .child(menu_bar(app, cx))
-        .child(middle)
-        .children(trailing)
+        .child(title_text(cx))
         .into_any_element()
 }
 
-/// Whether this window has to draw its own title bar, and with it the window
-/// controls.
-///
-/// Linux reports it through the decoration mode: when the compositor or the
-/// window manager draws the frame it already offers the controls, and drawing
-/// them again would duplicate them.  Windows always answers `Server`, so it is
-/// decided by the window options instead: `main.rs` asks for a transparent
-/// title bar, which strips the native caption, and this header takes its
-/// place.  macOS keeps its traffic lights, so nothing is drawn there.
-fn draws_own_title_bar(window: &Window) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        matches!(
-            window.window_decorations(),
-            gpui_kit::Decorations::Client { .. }
-        )
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = window;
-        true
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = window;
-        false
-    }
-}
-
-/// The draggable part of the header: the window title, plus the gestures a
-/// title bar is expected to offer.
-fn title_drag(cx: &mut Context<XcomApp>) -> AnyElement {
+/// The window title, centred in the space the header leaves free.
+fn title_text(cx: &mut Context<XcomApp>) -> AnyElement {
     div()
-        .id("title-drag")
         .flex_1()
         .h_full()
         .flex()
         .items_center()
         .justify_center()
-        .px_3()
-        // Windows drags and double-click-maximises a client area that is
-        // marked as a caption; the other platforms use the handlers below.
-        .window_control_area(gpui_kit::WindowControlArea::Drag)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, _| this.title_dragging = true),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, _, _| this.title_dragging = false),
-        )
-        .on_mouse_move(cx.listener(|this, _, window, _| {
-            if this.title_dragging {
-                this.title_dragging = false;
-                window.start_window_move();
-            }
-        }))
-        .on_double_click(|_, window, _| window.zoom_window())
-        .on_mouse_down(MouseButton::Right, |event, window, _| {
-            window.show_window_menu(event.position)
-        })
-        .test_support()
         .child(
             div()
                 .text_sm()
@@ -200,81 +64,23 @@ fn title_drag(cx: &mut Context<XcomApp>) -> AnyElement {
         .into_any_element()
 }
 
-/// Read the desktop's preferred window-button placement.
+/// The desktop's window-button placement, straight from the platform layer.
 ///
-/// GPUI's platform reports GNOME's layout once the portal/D-Bus settings have
-/// loaded; reading gsettings here as well means the very first frame already
-/// has the controls on the right side instead of flashing them on the right
-/// and then moving them.
-pub(crate) fn read_button_layout() -> gpui_kit::WindowButtonLayout {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(output) = std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.wm.preferences", "button-layout"])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let text = text.trim().trim_matches('\'').trim_matches('"');
-            if let Ok(layout) = gpui_kit::WindowButtonLayout::parse(text)
-                && layout
-                    .left
-                    .iter()
-                    .chain(layout.right.iter())
-                    .any(|button| matches!(button, Some(gpui_kit::WindowButton::Close)))
-            {
-                return layout;
-            }
-        }
+/// Linux reads GNOME's `button-layout` through the XDG settings portal and
+/// pushes changes to the windows; the other platforms have no such setting, and
+/// the conventional right-hand trio is the answer there.
+pub(crate) fn button_layout(cx: &App) -> gpui_kit::WindowButtonLayout {
+    if let Some(layout) = cx.button_layout() {
+        return layout;
     }
+    let mut right = [None; gpui_kit::MAX_BUTTONS_PER_SIDE];
+    right[0] = Some(gpui_kit::WindowButton::Minimize);
+    right[1] = Some(gpui_kit::WindowButton::Maximize);
+    right[2] = Some(gpui_kit::WindowButton::Close);
     gpui_kit::WindowButtonLayout {
         left: [None; gpui_kit::MAX_BUTTONS_PER_SIDE],
-        right: [
-            Some(gpui_kit::WindowButton::Minimize),
-            Some(gpui_kit::WindowButton::Maximize),
-            Some(gpui_kit::WindowButton::Close),
-        ],
+        right,
     }
-}
-
-/// One window control of the header.
-///
-/// The controls fill the header's height and keep their width on both sides of
-/// the menu group, so a left-hand layout starts with them at the window edge.
-fn window_control(
-    button: gpui_kit::WindowButton,
-    index: usize,
-    side: &'static str,
-    maximized: bool,
-) -> Option<AnyElement> {
-    use gpui_kit::WindowButton;
-    let (icon, label) = match button {
-        WindowButton::Minimize => (IconName::WindowMinimize, tr("最小化")),
-        WindowButton::Maximize if maximized => (IconName::WindowRestore, tr("还原")),
-        WindowButton::Maximize => (IconName::WindowMaximize, tr("最大化")),
-        WindowButton::Close => (IconName::WindowClose, tr("关闭")),
-    };
-    Some(
-        Button::new(SharedString::from(format!(
-            "window-{side}-{index}-{}",
-            button.id()
-        )))
-        .ghost()
-        .icon(icon)
-        .tooltip(label)
-        .w(px(36.0))
-        .h_full()
-        .flex_shrink_0()
-        .rounded(ButtonRounded::None)
-        .on_click(move |_, window, cx| match button {
-            WindowButton::Minimize => window.minimize_window(),
-            WindowButton::Maximize => window.zoom_window(),
-            WindowButton::Close => {
-                window.remove_window();
-                cx.quit();
-            }
-        })
-        .into_any_element(),
-    )
 }
 
 fn edge_strip(
@@ -527,12 +333,13 @@ pub fn render(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>)
         body = body.child(edge_strip("tool-strip", "‹", false, cx, main_split.clone()));
     }
 
-    // The window frame is rounded by the component library on Wayland (the
-    // theme's `window.radius`), which rounds the frame and the surface behind
-    // this view.  The elements painting the frame's edges have to follow: the
-    // root, the header and the status bar each round the corners they cover,
-    // otherwise their square backgrounds fill the corner pixels back in.  On a
-    // server-decorated or tiled window every radius here is zero.
+    // The library draws the frame on a client-decorated window and rounds it
+    // with the theme's `window_radius`; it documents that elements painting a
+    // window corner with their own background — the root surface, the title
+    // bar, an application's bottom bar — have to round that corner too, because
+    // GPUI clips to a rectangle.  The title bar rounds its own top edge, so only
+    // the root and the status bar are left here.  Every radius is zero on a
+    // server-decorated or tiled window.
     let radii = gpui_kit::component::window_corner_radii(window, cx);
 
     v_flex()
@@ -543,7 +350,7 @@ pub fn render(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>)
         .rounded_tr(radii.top_right)
         .rounded_bl(radii.bottom_left)
         .rounded_br(radii.bottom_right)
-        .child(header_bar(app, window, radii, cx))
+        .child(header_bar(app, cx))
         .child(body)
         .child(status_bar(app, radii, cx))
         .into_any_element()
@@ -2740,7 +2547,7 @@ fn stats_label_width(window: &Window, cx: &App) -> Pixels {
             }];
             window
                 .text_system()
-                .layout_line(label, font_size, &runs, None)
+                .layout_line(*label, font_size, &runs, None)
                 .width
         })
         .max()

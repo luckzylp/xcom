@@ -132,7 +132,7 @@ The **View → Language** submenu switches between **Simplified Chinese** and **
 
 ### Window and Decorations
 
-On Linux, when the compositor gives the window client-side decorations, the application draws its own title bar. It places minimize, maximize/restore and close in the position the desktop asks for (GNOME's button-layout setting), supports dragging the window by the empty title area, double-click to maximise or restore, and the window menu on right-click. Windows and macOS keep their native title bars and traffic lights.
+On Linux, when the compositor gives the window client-side decorations, the header is the component library's `TitleBar`: it asks the platform for the desktop's `button-layout` (GNOME's setting, read through the XDG settings portal) and draws minimize, maximize/restore and close on that side, drags the window from the empty title area, zooms on double click, opens the window menu on right-click, and rounds its top corners to the frame's radius. Windows draws the control buttons itself and lets the system hit-test them; macOS keeps its traffic lights. The frame and its rounded corners come from the library's `WindowBorder` on client-decorated windows, driven by `theme.window_radius` — the application states the radius (`theme::WINDOW_CORNER_RADIUS`, 10px) and nothing else.
 
 The configuration panel, tool panel and send area are resizable; drag a divider to resize, or drag it all the way to the edge to dock that region into a thin strip. Click the strip to reopen it. The View → Panels menu shows or hides each region, and sizes persist in the settings file.
 

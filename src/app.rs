@@ -446,15 +446,13 @@ pub struct XcomApp {
     pub(crate) needs_reset: bool,
     /// Whether the left panel's statistics section is expanded.
     pub(crate) stats_section_open: bool,
-    /// Whether a left press on the title bar is still a potential drag.
-    /// Only the Linux client-side title bar reads this.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) title_dragging: bool,
     /// Resizable state for the three columns and the log/send split.
     pub(crate) main_split: Entity<gpui_kit::component::resizable::ResizableState>,
     pub(crate) center_split: Entity<gpui_kit::component::resizable::ResizableState>,
-    /// Desktop window-button placement, read before the first frame and kept
-    /// current by the window's button-layout observer.
+    /// Desktop window-button placement, taken from the platform and kept
+    /// current by its own change notification.  The header's `TitleBar` reads
+    /// the platform value itself; the dialogs use this to put their close
+    /// control on the same side.
     pub(crate) button_layout: gpui_kit::WindowButtonLayout,
     button_layout_subscription: Option<Subscription>,
 }
@@ -563,10 +561,9 @@ impl XcomApp {
             last_window_size: None,
             last_clock_second: 0,
             needs_reset: false,
-            title_dragging: false,
             main_split,
             center_split,
-            button_layout: crate::ui::panels::read_button_layout(),
+            button_layout: crate::ui::panels::button_layout(cx),
             button_layout_subscription: None,
         };
 
@@ -769,20 +766,13 @@ impl XcomApp {
         let weak = cx.entity().downgrade();
         app.button_layout_subscription =
             Some(window.observe_button_layout_changed(move |_window, cx| {
-                if let Some(layout) = cx.button_layout()
-                    && layout
-                        .left
-                        .iter()
-                        .chain(layout.right.iter())
-                        .any(|button| matches!(button, Some(gpui_kit::WindowButton::Close)))
-                {
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.button_layout != layout {
-                            this.button_layout = layout;
-                            cx.notify();
-                        }
-                    });
-                }
+                let layout = crate::ui::panels::button_layout(cx);
+                let _ = weak.update(cx, |this, cx| {
+                    if this.button_layout != layout {
+                        this.button_layout = layout;
+                        cx.notify();
+                    }
+                });
             }));
 
         let weak = cx.entity().downgrade();
@@ -2411,14 +2401,12 @@ impl XcomApp {
     // -- appearance ---------------------------------------------------------
 
     fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A theme reload rebuilds the bundled defaults; `theme::apply` puts the
+        // frame radius back on top of them.
         if self.applied_theme != Some(self.settings.theme) {
             crate::theme::apply(cx, self.settings.theme);
             self.applied_theme = Some(self.settings.theme);
         }
-        // The frame's corner radius follows the session rather than the theme
-        // mode, so it survives the theme reloads the library performs on its
-        // own (an OS appearance change is one of them).
-        crate::theme::sync_window_radius(cx);
         let signature = (
             self.settings.fonts.ui_family.clone(),
             self.settings.fonts.ui_size,
@@ -2561,24 +2549,12 @@ mod ui_tests {
             window.render_frame(cx);
             assert_eq!(view.read(cx).settings.multi.entries.len(), before + 1);
 
-            // On Linux with client-side decorations the custom title bar
-            // must offer the window controls on whichever side the desktop
-            // chose.  Headless test windows may be server-decorated, in which
-            // case the native frame owns them and there is nothing to assert.
-            if window.try_find("title-drag").is_some() {
-                let close_ids = [
-                    "window-left-0-close",
-                    "window-left-1-close",
-                    "window-left-2-close",
-                    "window-right-0-close",
-                    "window-right-1-close",
-                    "window-right-2-close",
-                ];
-                assert!(
-                    close_ids.iter().any(|id| window.try_find(*id).is_some()),
-                    "the title bar must offer a close control"
-                );
-            }
+            // The menu bar rides inside the library's title bar, which owns
+            // the window controls, the drag region and the frame's top corners.
+            assert!(
+                window.try_find("title-bar").is_some(),
+                "the header must be the library's title bar"
+            );
 
             window.close_all_dialogs(cx);
             window.render_frame(cx);
@@ -2781,7 +2757,9 @@ mod ui_tests {
             window.render_frame(cx);
 
             let px = |value: gpui_kit::Pixels| f32::from(value);
-            let header = window.find("header-bar").bounds();
+            // The header is the library's `TitleBar`: one 34px row that owns
+            // the window controls, the drag area and the top corner radii.
+            let header = window.find("title-bar").bounds();
             let top = px(header.origin.y);
             let bottom = top + px(header.size.height);
             assert!(
@@ -2987,9 +2965,9 @@ mod ui_tests {
         .unwrap();
     }
 
-    /// A window whose frame the compositor draws keeps square corners: the app
-    /// only rounds a frame it draws itself, and only where the corners can be
-    /// transparent (see `ui::panels::WINDOW_CORNER_RADIUS`).
+    /// A window whose frame the compositor draws keeps square corners: the
+    /// library only rounds a frame it draws itself, so the theme's radius
+    /// (`theme::WINDOW_CORNER_RADIUS`) turns into zero here.
     #[gpui_kit::test]
     fn a_compositor_decorated_window_keeps_square_corners(cx: &mut TestAppContext) {
         let _guard = ui_test_lock();
@@ -3004,6 +2982,12 @@ mod ui_tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
+            use gpui_kit::component::ActiveTheme as _;
+            assert_eq!(
+                cx.theme().window_radius,
+                px(crate::theme::WINDOW_CORNER_RADIUS),
+                "the app must state the frame radius explicitly; the bundled default is zero"
+            );
             assert!(
                 matches!(window.window_decorations(), gpui_kit::Decorations::Server),
                 "the headless window is server decorated, so it never draws a frame"
