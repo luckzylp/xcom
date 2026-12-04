@@ -5,6 +5,7 @@
 
 mod app;
 mod encoding;
+mod engine;
 mod fonts;
 mod hex;
 mod highlight;

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, unbounded};
 use serialport::{ClearBuffer, SerialPort};
 
 use super::config::{OpenPlan, SerialConfig};
@@ -70,6 +70,12 @@ pub struct SerialLink {
     /// UI thread never blocks on a modem-status syscall.
     signals: Arc<Mutex<Signals>>,
     signals_thread: Option<JoinHandle<()>>,
+    /// Fires when the sampler thread has dropped its port handle.
+    ///
+    /// serialport opens the device exclusively, so a reopen before that handle
+    /// goes away fails with "unable to acquire exclusive lock"; `close` waits
+    /// for it, bounded, instead of leaving the user with a random error.
+    signals_done: Option<Receiver<()>>,
 }
 
 impl SerialLink {
@@ -88,6 +94,7 @@ impl SerialLink {
             writer: None,
             signals: Arc::new(Mutex::new(Signals::default())),
             signals_thread: None,
+            signals_done: None,
         }
     }
 
@@ -161,11 +168,14 @@ impl SerialLink {
             self.events_tx.clone(),
             Arc::clone(&stop),
         ));
+        let (signals_done_tx, signals_done_rx) = bounded(1);
         self.signals_thread = Some(spawn_signals(
             signals_port,
             Arc::clone(&self.signals),
             Arc::clone(&stop),
+            signals_done_tx,
         ));
+        self.signals_done = Some(signals_done_rx);
 
         self.port = Some(port);
         self.config = Some(config.clone());
@@ -185,7 +195,13 @@ impl SerialLink {
         self.config = None;
 
         self.stop.store(true, Ordering::Relaxed);
-        // Dropping the sender terminates the writer loop.
+        // The writer polls the flag (the engine holds a clone of the queue, so
+        // the channel never disconnects); an empty chunk wakes it at once
+        // rather than after one poll interval, because `close` joins it from
+        // the UI thread.
+        if let Some(tx) = self.write_tx.as_ref() {
+            let _ = tx.try_send(Vec::new());
+        }
         self.write_tx = None;
 
         if let Some(handle) = self.reader.take() {
@@ -202,6 +218,12 @@ impl SerialLink {
         // shared `Arc<Mutex<Signals>>` keeps the snapshot alive until then, and
         // is reset below so the UI sees a clean state immediately.
         drop(self.signals_thread.take());
+        // Let the sampler release its handle before returning: a reopen in the
+        // next moment must not trip over the exclusive lock.  Bounded, because
+        // a modem-status query can block for a while on Windows.
+        if let Some(done) = self.signals_done.take() {
+            let _ = done.recv_timeout(Duration::from_millis(200));
+        }
         // Reset the cached snapshot so a reopened port starts from a clean
         // state.  Poisoned-lock recovery matches `signals()`.
         *self.signals.lock().unwrap_or_else(|e| e.into_inner()) = Signals::default();
@@ -229,6 +251,15 @@ impl SerialLink {
             }
             Err(TrySendError::Disconnected(_)) => Err(crate::i18n::tr("串口已关闭").to_owned()),
         }
+    }
+
+    /// A handle onto the writer queue, for the send engine.
+    ///
+    /// Cloning the sender is what lets timed transmissions run without the UI
+    /// thread; the bytes still go through the same bounded queue and the same
+    /// writer thread, so ordering against manual sends is preserved.
+    pub fn writer(&self) -> Option<Sender<Vec<u8>>> {
+        self.write_tx.clone()
     }
 
     /// Non-blocking read of pending link events.
@@ -335,6 +366,7 @@ fn spawn_signals(
     mut port: Box<dyn SerialPort>,
     out: Arc<Mutex<Signals>>,
     stop: Arc<AtomicBool>,
+    done: Sender<()>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("serial-signals".to_owned())
@@ -361,6 +393,8 @@ fn spawn_signals(
                     slept += slice;
                 }
             }
+            // The port handle is about to be dropped; `close` waits for this.
+            let _ = done.send(());
         })
         .expect("failed to spawn serial signals thread")
 }
@@ -374,29 +408,42 @@ fn spawn_writer(
     thread::Builder::new()
         .name("serial-writer".to_owned())
         .spawn(move || {
-            // `recv` returns Err once every sender is dropped, which is how we
-            // learn that the link was closed.
-            while let Ok(chunk) = queue.recv() {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let len = chunk.len();
-                match port.write_all(&chunk) {
-                    Ok(()) => {
-                        let _ = port.flush();
-                        if events.send(SerialEvent::Written(len)).is_err() {
+            // The queue alone cannot tell this thread that the link closed:
+            // the send engine holds a clone of the sender (that is how timed
+            // sends work without the UI thread), so `recv` never disconnects.
+            // Poll the stop flag instead, at a granularity that keeps `close`
+            // from stalling the caller.
+            loop {
+                match queue.recv_timeout(Duration::from_millis(50)) {
+                    Ok(chunk) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let len = chunk.len();
+                        match port.write_all(&chunk) {
+                            Ok(()) => {
+                                let _ = port.flush();
+                                if events.send(SerialEvent::Written(len)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = events.send(SerialEvent::WriteFailed(crate::i18n::tr1(
+                                    "发送失败: {}",
+                                    &err,
+                                )));
+                                if is_fatal(&err) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if stop.load(Ordering::Relaxed) {
                             break;
                         }
                     }
-                    Err(err) => {
-                        let _ = events.send(SerialEvent::WriteFailed(crate::i18n::tr1(
-                            "发送失败: {}",
-                            &err,
-                        )));
-                        if is_fatal(&err) {
-                            break;
-                        }
-                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         })

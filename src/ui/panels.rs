@@ -1425,7 +1425,8 @@ fn send_area(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp>)
                 .on_change(cx.listener(|this, value, _, cx| {
                     if this.link.is_open() {
                         this.settings.send.timed = *value;
-                        this.last_timed_send = None;
+                        // A run state, but the engine has to learn about it.
+                        this.touch_engine_inputs();
                     } else if *value {
                         this.warn(tr("串口未打开"));
                     }
@@ -1853,7 +1854,7 @@ fn multi_panel(
                         this.stop_multi_run(Level::Info, tr("已停止循环发送"));
                     } else if *value && this.link.is_open() {
                         this.settings.multi.loop_enabled = true;
-                        this.start_multi_run(true, std::time::Instant::now());
+                        this.start_multi_run(true);
                     } else if *value {
                         this.warn(tr("串口未打开"));
                     }
@@ -2181,7 +2182,7 @@ fn protocol_panel(
     cx: &mut Context<XcomApp>,
 ) -> AnyElement {
     let config = app.settings.protocol.clone();
-    let running = app.protocol.is_running();
+    let running = app.protocol_running;
     let open = app.link.is_open();
     let weak = cx.entity().downgrade();
     let mono = cx.theme().mono_font_family.clone();
@@ -2203,7 +2204,7 @@ fn protocol_panel(
         .iter()
         .map(|line| (line.level, line.text.clone(), line.stamp.clone()))
         .collect::<Vec<_>>();
-    let task = app.protocol.task_kind().map(|kind| tr(kind.label()));
+    let task = app.protocol_task.map(|kind| tr(kind.label()));
 
     let mut actions = h_flex()
         .gap_1()
@@ -2320,7 +2321,7 @@ fn protocol_panel(
                         .checked(config.auto_send)
                         .on_change(cx.listener(|this, value, _, cx| {
                             this.settings.protocol.auto_send = *value;
-                            this.protocol.set_config(this.settings.protocol.clone());
+                            this.set_protocol_config(this.settings.protocol.clone());
                             this.mark_settings_dirty();
                             cx.notify();
                         })),
@@ -2331,7 +2332,7 @@ fn protocol_panel(
                         .checked(config.show_raw)
                         .on_change(cx.listener(|this, value, _, cx| {
                             this.settings.protocol.show_raw = *value;
-                            this.protocol.set_config(this.settings.protocol.clone());
+                            this.set_protocol_config(this.settings.protocol.clone());
                             this.mark_settings_dirty();
                             cx.notify();
                         })),
@@ -2342,7 +2343,7 @@ fn protocol_panel(
                         .checked(config.auto_wrap)
                         .on_change(cx.listener(|this, value, _, cx| {
                             this.settings.protocol.auto_wrap = *value;
-                            this.protocol.set_config(this.settings.protocol.clone());
+                            this.set_protocol_config(this.settings.protocol.clone());
                             this.mark_settings_dirty();
                             cx.notify();
                         })),
