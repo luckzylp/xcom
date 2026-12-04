@@ -316,7 +316,13 @@ impl XcomApp {
         let content_height = total_rows as f32 * row_height;
         let offset = self.log_view.scroll.offset();
         let max_offset = self.log_view.scroll.max_offset();
-        let at_bottom = max_offset.y <= px(0.0) || offset.y >= max_offset.y - px(2.0);
+        // GPUI's scroll offset is negative going down ("the offset is the
+        // distance from the top of the container to the first child, and it
+        // becomes more negative as you scroll").  The view thinks in pixels
+        // scrolled *past*, which is positive — getting this wrong pinned
+        // `first` at zero and left the viewport empty once the log outgrew it.
+        let scrolled = (-offset.y).max(px(0.0)).min(max_offset.y.max(px(0.0)));
+        let at_bottom = max_offset.y <= px(0.0) || scrolled >= max_offset.y - px(2.0);
 
         let follow = self.settings.auto_scroll && !self.log_view.has_selection();
         if follow {
@@ -337,11 +343,12 @@ impl XcomApp {
             self.log_view.following = true;
         }
 
-        let first = ((offset.y.max(px(0.0)) / row_height).floor() as usize).min(total_rows);
-        let last = (((offset.y.max(px(0.0)) + viewport.size.height) / row_height).ceil() as usize
-            + 1)
-        .min(total_rows);
+        let first = ((scrolled / row_height).floor() as usize).min(total_rows);
+        let last =
+            (((scrolled + viewport.size.height) / row_height).ceil() as usize + 1).min(total_rows);
 
+        #[cfg(test)]
+        probe::set_range(first, last);
         self.log_view.lines.clear();
         let mut rows: Vec<AnyElement> = Vec::with_capacity(last.saturating_sub(first));
         for index in first..last {
@@ -648,7 +655,9 @@ impl XcomApp {
             return None;
         }
         let offset = self.log_view.scroll.offset();
-        let content_y = position.y - bounds.top() + offset.y;
+        // Same sign convention as the row range above.
+        let scrolled = (-offset.y).max(px(0.0));
+        let content_y = position.y - bounds.top() + scrolled;
         let row = (content_y / self.log_view.row_height).floor().max(0.0) as usize;
         let row = row.min(self.log.row_count() - 1);
         let row_id = self.log.row_id(row);
@@ -667,6 +676,25 @@ impl XcomApp {
             None => 0,
         };
         Some(Caret { row: row_id, col })
+    }
+}
+
+/// What the last frame painted, for the layout tests.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RANGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set_range(first: usize, last: usize) {
+        RANGE.with(|range| range.set(Some((first, last))));
+    }
+
+    /// The row range (`first..last`) the view rendered last frame.
+    pub(crate) fn range() -> Option<(usize, usize)> {
+        RANGE.with(Cell::get)
     }
 }
 

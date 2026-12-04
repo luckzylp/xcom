@@ -193,13 +193,17 @@ pub fn render(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>)
     let theme = cx.theme().clone();
     let weak = cx.entity().downgrade();
     let left_width = px(app.settings.left_panel_width);
-    let right_width = px(app.settings.right_panel_width);
     // The narrowest the tool panel can be and still show its table: the stored
     // setting's floor and the table's own measured minimum.  The splitter uses
     // it as the width to snap back to, and as the deadline past which a drag
     // counts as a collapse.
     let multi_widths = MultiWidths::measure(window, cx);
     let tool_floor = crate::settings::RIGHT_PANEL_MIN.max(multi_table_min_width(multi_widths));
+    // `size()` is the panel's *initial* width, applied when its state is made.
+    // Opening narrower than the measured table — a stored width from a smaller
+    // interface font — clips its last column, so the floor wins here.  Dragging
+    // still works: the group's own state owns the size after this.
+    let right_width = px(app.settings.right_panel_width.max(tool_floor));
     let send_height = px(app.settings.send_area_height);
     let show_config = app.settings.show_config_panel;
     let show_tool = app.settings.show_tool_panel;

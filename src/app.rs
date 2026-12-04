@@ -18,7 +18,7 @@ use gpui_kit::{KeyBinding, actions};
 use crate::encoding::{AutoDetector, EncodingChoice, EncodingId};
 use crate::engine::{
     Command, EngineHandle, Event as EngineEvent, FileEnd, Finish, Inputs, MultiPlan, PlannedEntry,
-    TimedSend,
+    TimedSend, WriteKind,
 };
 use crate::i18n::tr;
 use crate::logfile::LogFile;
@@ -1085,6 +1085,9 @@ impl XcomApp {
     }
 
     pub(crate) fn close_port(&mut self) {
+        if let Some(kind) = self.protocol_task {
+            self.info(crate::i18n::tr1("已停止{}", tr(kind.label())));
+        }
         // Synchronous: nothing may slip into the writer queue after the link
         // goes away.
         self.engine.set_link_open(false);
@@ -1590,7 +1593,6 @@ impl XcomApp {
                 self.multi_active = false;
                 self.multi_wait = None;
                 self.multi_sent = None;
-                self.multi_cycles = 0;
                 match reason {
                     Finish::Completed => {
                         self.ok(crate::i18n::tr1("已发送 {} 条已勾选条目", sent));
@@ -1598,6 +1600,8 @@ impl XcomApp {
                     Finish::LimitReached => {
                         self.settings.multi.loop_enabled = false;
                         self.mark_settings_dirty();
+                        // The passes are done; the next run starts from zero.
+                        self.multi_cycles = 0;
                         self.ok(crate::i18n::tr1("循环发送已完成 {} 次", cycles));
                     }
                     Finish::NoEntries => {
@@ -1617,7 +1621,16 @@ impl XcomApp {
                     }
                 }
             }
-            EngineEvent::TimedSent { bytes } => self.echo_sent(&bytes),
+            EngineEvent::TimedSent { bytes } => {
+                self.echo_sent(&bytes);
+                // 定时发送 used to go through `send_once`, which remembered
+                // the buffer; the engine sends a snapshot, so remember it here.
+                let buffer = self.settings.send.buffer.clone();
+                if self.settings.send.history.first() != Some(&buffer) {
+                    self.settings.send.remember(&buffer);
+                    self.mark_settings_dirty();
+                }
+            }
             EngineEvent::FileProgress { sent, total } => {
                 if let Some(view) = self.file_send.as_mut() {
                     view.sent = sent;
@@ -1660,7 +1673,14 @@ impl XcomApp {
                     self.protocol_progress = None;
                 }
             }
-            EngineEvent::WriteRefused { error, .. } => self.error(error),
+            EngineEvent::WriteRefused { what, error } => {
+                if what == WriteKind::Multi {
+                    // The engine holds the entry and retries; nothing is being
+                    // waited out, so the countdown must not keep drawing.
+                    self.multi_wait = None;
+                }
+                self.error(error);
+            }
         }
     }
 
@@ -1671,6 +1691,11 @@ impl XcomApp {
 
     /// Hand a protocol transfer to the engine.
     pub(crate) fn begin_protocol(&mut self, kind: TaskKind, data: Vec<u8>) {
+        // Claim it now: bytes are forwarded to the engine only while it is
+        // running (or the panel is visible), and the engine's confirmation
+        // arrives a frame later.
+        self.protocol_running = true;
+        self.protocol_task = Some(kind);
         self.sync_engine_link();
         self.engine.send(Command::ProtocolStart {
             kind,
@@ -3851,7 +3876,84 @@ pub(crate) mod ui_tests {
         );
     }
 
+    /// A stored panel width from a smaller interface font must not clip the
+    /// table's last column: the panel opens at least as wide as its table.
+    #[gpui_kit::test]
+    fn the_tool_panel_opens_wide_enough_for_a_large_font(cx: &mut TestAppContext) {
+        let _guard = ui_test_lock();
+        cx.update(gpui_kit::init);
+        let mut settings = crate::settings::Settings {
+            show_tool_panel: true,
+            ..Default::default()
+        };
+        settings.fonts.ui_size = 24.0;
+        // The default width was chosen for the default font.
+        settings.right_panel_width = crate::settings::RIGHT_PANEL_MIN;
+        let (handle, _view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| XcomApp::new(window, cx, settings.clone()))
+            })
+            .expect("open the application window")
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let widths = crate::ui::panels::MultiWidths::measure(window, cx);
+            let needed = crate::ui::panels::multi_table_min_width(widths);
+            let width = f32::from(window.find("tool-panel").bounds().size.width);
+            assert!(
+                width + 0.5 >= needed,
+                "the panel opened at {width}, its table needs {needed}"
+            );
+        })
+        .unwrap();
+    }
+
     /// The multi-send table draws a header row over its columns.
+    /// The receive view follows the tail: with more rows than fit, it has to
+    /// paint the end of the log, not its first page.  GPUI's scroll offset is
+    /// negative, and reading it as positive pinned the first row at zero — the
+    /// viewport went blank once the log outgrew it, while the counters kept
+    /// climbing.
+    #[gpui_kit::test]
+    fn the_log_view_keeps_painting_the_tail(cx: &mut TestAppContext) {
+        let _guard = ui_test_lock();
+        cx.update(gpui_kit::init);
+        let settings = crate::settings::Settings::default();
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| XcomApp::new(window, cx, settings.clone()))
+            })
+            .expect("open the application window")
+        });
+
+        view.update(cx, |app, _| {
+            for index in 0..2000 {
+                app.log.append(format!("row {index}\n").as_bytes(), 0);
+            }
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            // The first frame learns the scroll bounds; the second one can
+            // follow the tail with them.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let total = view.read(cx).log.row_count();
+            let (first, last) = crate::ui::log_view::probe::range().expect("a painted range");
+            assert_eq!(last, total, "the newest row must be in the view");
+            assert!(
+                first > 0,
+                "the view painted from the top of the log ({first}..{last} of {total})"
+            );
+            assert!(
+                last - first > 1,
+                "the viewport is empty ({first}..{last} of {total})"
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn multi_send_headers_sit_above_their_columns(cx: &mut TestAppContext) {
         let _guard = ui_test_lock();
