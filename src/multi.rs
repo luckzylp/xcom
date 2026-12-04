@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 /// nothing outside the old paging UI.
 pub const FORMAT_VERSION: u32 = 2;
 
+/// The largest per-entry 延迟 the field accepts, in milliseconds.
+///
+/// One bound for the stored value, the field's clamp and the width the column
+/// is measured at: they have to agree, or the cell clips what it let through.
+pub const MAX_DELAY_MS: u64 = 3_600_000;
+
 /// One preset command.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,7 +94,7 @@ impl MultiSend {
             self.version = FORMAT_VERSION;
         }
         for entry in &mut self.entries {
-            entry.delay_ms = entry.delay_ms.min(3_600_000);
+            entry.delay_ms = entry.delay_ms.min(MAX_DELAY_MS);
         }
         // Zero passes would look like a loop that silently does nothing.
         self.loop_count = self.loop_count.map(|n| n.clamp(1, 1_000_000));

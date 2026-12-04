@@ -31,12 +31,14 @@ pub const LEFT_PANEL_DEFAULT: f32 = 300.0;
 pub const LEFT_PANEL_MIN: f32 = 269.0;
 pub const LEFT_PANEL_MAX: f32 = 460.0;
 /// Default width of the multi-send / protocol panel.
-pub const RIGHT_PANEL_DEFAULT: f32 = 368.0;
-/// The floor is the multi-send table's own minimum width (362) plus a little
-/// slack for the panel border, so the table never gets squeezed into a
-/// horizontal scroll bar.  `multi_table_min_width()` in `ui::panels` computes
-/// the 362 and a test keeps the two in step.
-pub const RIGHT_PANEL_MIN: f32 = 368.0;
+pub const RIGHT_PANEL_DEFAULT: f32 = 384.0;
+/// The floor is the multi-send table's own minimum width at the default
+/// interface font (362) plus the slack the panel border takes, so the table
+/// starts out comfortable.  `multi_table_min_width()` in `ui::panels` measures
+/// the table at the font actually in use — a larger font widens the panel's
+/// splitter floor, and the text columns give way rather than pushing 删除 out
+/// of the panel.
+pub const RIGHT_PANEL_MIN: f32 = 384.0;
 pub const RIGHT_PANEL_MAX: f32 = 760.0;
 /// Default height of the send area below the log.
 pub const SEND_AREA_DEFAULT: f32 = 196.0;

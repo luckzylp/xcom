@@ -1836,7 +1836,7 @@ impl XcomApp {
                         && let Ok(value) = state.read(cx).value().trim().parse::<u64>()
                         && let Some(entry) = this.settings.multi.entries.get_mut(index)
                     {
-                        entry.delay_ms = value.min(3_600_000);
+                        entry.delay_ms = value.min(crate::multi::MAX_DELAY_MS);
                         this.mark_settings_dirty();
                     }
                 },
@@ -3675,8 +3675,9 @@ mod ui_tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let stored = view.read(cx).settings.right_panel_width;
-            let floor =
-                crate::settings::RIGHT_PANEL_MIN.max(crate::ui::panels::multi_table_min_width());
+            let widths = crate::ui::panels::MultiWidths::measure(window, cx);
+            let floor = crate::settings::RIGHT_PANEL_MIN
+                .max(crate::ui::panels::multi_table_min_width(widths));
             let panel = window.find("tool-panel").bounds();
             let boundary = panel.origin.x;
             let y = panel.origin.y + gpui_kit::px(60.0);
@@ -3762,7 +3763,7 @@ mod ui_tests {
     /// The tool panel's floor covers the multi-send table's widest row.
     #[test]
     fn the_tool_panel_floor_fits_the_multi_send_table() {
-        let table = crate::ui::panels::multi_table_min_width();
+        let table = crate::ui::panels::multi_table_min_width(crate::ui::panels::MultiWidths::BASE);
         assert!(
             crate::settings::RIGHT_PANEL_MIN > table,
             "RIGHT_PANEL_MIN ({}) must exceed the table's minimum width ({table})",

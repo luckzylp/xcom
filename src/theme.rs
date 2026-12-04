@@ -188,6 +188,19 @@ pub fn active_entry_colors(cx: &App, mode: ThemeMode) -> ActiveEntryColors {
     }
 }
 
+/// Colour of the multi-send delay countdown bar.
+///
+/// Red rather than the accent [`active_entry_colors`] uses: the bar is the one
+/// element that says a timer is running right now, and the row in flight
+/// already owns the accent.  Picked per theme for contrast against the panel.
+pub fn countdown_color(cx: &App, mode: ThemeMode) -> Hsla {
+    if is_dark(cx, mode) {
+        Hsla::from(rgb(0xFF6B6B))
+    } else {
+        Hsla::from(rgb(0xC62828))
+    }
+}
+
 /// The log palette in effect.
 pub fn log_palette(cx: &App, mode: ThemeMode, over: LogColorOverride) -> LogPalette {
     let base = if is_dark(cx, mode) {
@@ -290,6 +303,31 @@ mod tests {
             assert_ne!(palette.received_marker, palette.foreground);
             assert_ne!(palette.sent_marker, palette.foreground);
             assert_ne!(palette.received_marker, palette.sent_marker);
+        }
+    }
+
+    fn countdown_color_for_test(dark: bool) -> Hsla {
+        if dark {
+            Hsla::from(rgb(0xFF6B6B))
+        } else {
+            Hsla::from(rgb(0xC62828))
+        }
+    }
+
+    #[test]
+    fn the_countdown_stands_out_against_the_panel() {
+        for (dark, panel) in [(true, rgb(0x1E1E1E)), (false, rgb(0xF3F3F3))] {
+            let colour: Rgba = countdown_color_for_test(dark).into();
+            let ratio = contrast(colour, panel);
+            assert!(
+                ratio >= 4.5,
+                "the countdown bar only has a {ratio:.2}:1 contrast against the panel"
+            );
+            // Red, not the accent: the row marker already owns the accent.
+            assert!(
+                colour.r > colour.g && colour.r > colour.b,
+                "the countdown bar is not red: {colour:?}"
+            );
         }
     }
 

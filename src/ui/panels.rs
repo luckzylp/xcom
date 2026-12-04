@@ -115,9 +115,10 @@ fn edge_strip(
             let reopen = if left {
                 this.settings.left_panel_width.max(240.0)
             } else {
-                this.settings
-                    .right_panel_width
-                    .max(crate::settings::RIGHT_PANEL_MIN.max(multi_table_min_width()))
+                this.settings.right_panel_width.max(
+                    crate::settings::RIGHT_PANEL_MIN
+                        .max(multi_table_min_width(MultiWidths::measure(window, cx))),
+                )
             };
             if left {
                 this.settings.show_config_panel = true;
@@ -197,7 +198,8 @@ pub fn render(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>)
     // setting's floor and the table's own measured minimum.  The splitter uses
     // it as the width to snap back to, and as the deadline past which a drag
     // counts as a collapse.
-    let tool_floor = crate::settings::RIGHT_PANEL_MIN.max(multi_table_min_width());
+    let multi_widths = MultiWidths::measure(window, cx);
+    let tool_floor = crate::settings::RIGHT_PANEL_MIN.max(multi_table_min_width(multi_widths));
     let send_height = px(app.settings.send_area_height);
     let show_config = app.settings.show_config_panel;
     let show_tool = app.settings.show_tool_panel;
@@ -267,7 +269,7 @@ pub fn render(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>)
                 // and a release past the collapse point hides the panel.
                 .size_range(px(1.0)..px(crate::settings::RIGHT_PANEL_MAX))
                 .fixed()
-                .child(tool_panel(app, window, cx)),
+                .child(tool_panel(app, window, cx, multi_widths)),
         )
         .on_resize({
             let weak = weak.clone();
@@ -1557,7 +1559,12 @@ fn send_area(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp>)
     area.into_any_element()
 }
 
-fn tool_panel(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>) -> AnyElement {
+fn tool_panel(
+    app: &mut XcomApp,
+    window: &mut Window,
+    cx: &mut Context<XcomApp>,
+    multi_widths: MultiWidths,
+) -> AnyElement {
     v_flex()
         .id("tool-panel")
         .test_support()
@@ -1588,7 +1595,7 @@ fn tool_panel(app: &mut XcomApp, window: &mut Window, cx: &mut Context<XcomApp>)
                 )),
         )
         .child(match app.side_tab {
-            SideTab::Multi => multi_panel(app, window, cx),
+            SideTab::Multi => multi_panel(app, window, cx, multi_widths),
             SideTab::Protocol => protocol_panel(app, window, cx),
         })
         .into_any_element()
@@ -1620,15 +1627,98 @@ impl gpui_kit::Render for DragEntry {
 /// (内容 / 备注) share what is left 62/38, which is how the egui version sizes
 /// them; the header above a column uses the same number so the two never
 /// drift apart.
-const MULTI_ENABLE_W: f32 = 30.0;
-const MULTI_INDEX_W: f32 = 24.0;
-const MULTI_HEX_W: f32 = 30.0;
-const MULTI_NEWLINE_W: f32 = 32.0;
-const MULTI_DELAY_W: f32 = 58.0;
-const MULTI_SEND_W: f32 = 52.0;
-const MULTI_DELETE_W: f32 = 24.0;
 const MULTI_COLUMN_GAP: f32 = 5.0;
 const MULTI_TEXT_MIN: f32 = 32.0;
+/// Padding a measured column carries around its text: what the input or button
+/// puts inside the cell, plus a point of slack for rounded glyph advances.
+const MULTI_CELL_PAD: f32 = 16.0;
+/// The same for a bare label, which has no widget padding of its own.
+const MULTI_LABEL_PAD: f32 = 8.0;
+/// The largest 延迟 the field accepts, as it displays.
+const MULTI_DELAY_SAMPLE: &str = "3600000";
+
+/// The multi-send table's fixed column widths, at the interface font in use.
+///
+/// The columns that carry text — `#`, 延迟, 发送, 删除 — are measured from their
+/// widest content rather than written as constants: the 延迟 cell has to hold
+/// `3600000`, and the buttons their label at whatever interface font the user
+/// picked.  Measuring happens once per frame and never looks at the value that
+/// is actually typed, so the row's width cannot depend on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MultiWidths {
+    enable: f32,
+    index: f32,
+    hex: f32,
+    newline: f32,
+    delay: f32,
+    send: f32,
+    delete: f32,
+}
+
+impl MultiWidths {
+    /// The widths at the default interface font, before anything is measured.
+    pub(crate) const BASE: Self = Self {
+        enable: 30.0,
+        index: 24.0,
+        hex: 30.0,
+        newline: 32.0,
+        delay: 58.0,
+        send: 52.0,
+        delete: 24.0,
+    };
+
+    /// Build the widths from a text measuring function.
+    fn from_texts(mut text: impl FnMut(&str) -> f32) -> Self {
+        let base = Self::BASE;
+        let index = text("000") + MULTI_LABEL_PAD;
+        let delay = text(MULTI_DELAY_SAMPLE) + MULTI_CELL_PAD;
+        let send = text(tr("发送")) + MULTI_CELL_PAD;
+        let delete = text("×") + MULTI_CELL_PAD;
+        Self {
+            // Checkboxes are sized by the component, not by the font.
+            enable: base.enable,
+            index: index.max(base.index),
+            hex: base.hex,
+            newline: base.newline,
+            delay: delay.max(base.delay),
+            send: send.max(base.send),
+            delete: delete.max(base.delete),
+        }
+    }
+
+    /// Measure the columns at the interface font in use.
+    pub(crate) fn measure(window: &mut Window, cx: &App) -> Self {
+        let size = cx.theme().font_size;
+        Self::from_texts(|sample| measure_text(window, cx, sample, size))
+    }
+
+    /// The width the seven fixed columns take together.
+    fn fixed(&self) -> f32 {
+        self.enable + self.index + self.hex + self.newline + self.delay + self.send + self.delete
+    }
+}
+
+/// Measure one string in the interface font.
+fn measure_text(window: &mut Window, cx: &App, sample: &str, size: Pixels) -> f32 {
+    let theme = cx.theme();
+    let runs = [gpui_kit::TextRun {
+        len: sample.len(),
+        font: gpui_kit::Font {
+            family: theme.font_family.clone(),
+            ..Default::default()
+        },
+        color: theme.foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    f32::from(
+        window
+            .text_system()
+            .layout_line(sample, size, &runs, None)
+            .width,
+    )
+}
 /// Header text per column; the last two carry no header.
 ///
 /// Translated at use rather than stored, because a `const` cannot call `tr`
@@ -1641,7 +1731,7 @@ fn multi_headers() -> [&'static str; 9] {
         tr("备注"),
         "HEX",
         tr("新行"),
-        tr("延迟"),
+        tr("延迟(ms)"),
         "",
         "",
     ]
@@ -1655,15 +1745,8 @@ const MULTI_ROW_HEIGHT: f32 = 24.0;
 /// A panel narrower than this pushes the delete button past the header row,
 /// which is what the egui version prevents by measuring the table first and
 /// giving the panel that width as its floor.
-pub(crate) fn multi_table_min_width() -> f32 {
-    let fixed = MULTI_ENABLE_W
-        + MULTI_INDEX_W
-        + MULTI_HEX_W
-        + MULTI_NEWLINE_W
-        + MULTI_DELAY_W
-        + MULTI_SEND_W
-        + MULTI_DELETE_W;
-    fixed + MULTI_COLUMN_GAP * 8.0 + MULTI_TEXT_MIN * 2.0 + 8.0
+pub(crate) fn multi_table_min_width(widths: MultiWidths) -> f32 {
+    widths.fixed() + MULTI_COLUMN_GAP * 8.0 + MULTI_TEXT_MIN * 2.0 + 8.0
 }
 
 /// One fixed-width header cell.
@@ -1683,7 +1766,11 @@ fn multi_header_cell_flex(text: &'static str, grow: f32, cx: &Context<XcomApp>) 
     div()
         .flex_grow(grow)
         .flex_basis(px(0.0))
-        .min_w(px(MULTI_TEXT_MIN))
+        // The two text columns are the only ones that can give way.  Holding a
+        // minimum here once a measured column no longer fits pushes the row's
+        // last control — 删除 — out of the panel instead, which is the bug this
+        // whole model exists to prevent.
+        .min_w(px(0.0))
         .text_sm()
         .font_bold()
         .text_color(cx.theme().muted_foreground)
@@ -1691,7 +1778,12 @@ fn multi_header_cell_flex(text: &'static str, grow: f32, cx: &Context<XcomApp>) 
         .into_any_element()
 }
 
-fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp>) -> AnyElement {
+fn multi_panel(
+    app: &mut XcomApp,
+    _window: &mut Window,
+    cx: &mut Context<XcomApp>,
+    widths: MultiWidths,
+) -> AnyElement {
     let running = app.multi_run_active();
     let open = app.link.is_open();
     let entries = app.settings.multi.entries.clone();
@@ -1702,6 +1794,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
     let sent = app.multi_run_sent();
     let countdown = app.multi_delay_countdown(std::time::Instant::now());
     let active = crate::theme::active_entry_colors(cx, app.settings.theme);
+    let countdown_colour = crate::theme::countdown_color(cx, app.settings.theme);
     let newline_cr = app.settings.multi.newline_cr;
     let newline_lf = app.settings.multi.newline_lf;
     let all_newline = !entries.is_empty() && entries.iter().all(|entry| entry.newline);
@@ -1868,7 +1961,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             })
             // 启用
             .child(
-                div().w(px(MULTI_ENABLE_W)).flex_shrink_0().child(
+                div().w(px(widths.enable)).flex_shrink_0().child(
                     Checkbox::new(("multi-enabled", index))
                         .checked(entry.enabled)
                         .on_change(cx.listener(move |this, value, _, cx| {
@@ -1883,7 +1976,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             // #
             .child(if running {
                 div()
-                    .w(px(MULTI_INDEX_W))
+                    .w(px(widths.index))
                     .flex_shrink_0()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
@@ -1892,7 +1985,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             } else {
                 div()
                     .id(("multi-drag", index))
-                    .w(px(MULTI_INDEX_W))
+                    .w(px(widths.index))
                     .flex_shrink_0()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
@@ -1905,19 +1998,19 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
                 div()
                     .flex_grow(62.0)
                     .flex_basis(px(0.0))
-                    .min_w(px(MULTI_TEXT_MIN))
+                    .min_w(px(0.0))
                     .child(Input::new(&inputs.text).w_full()),
             )
             .child(
                 div()
                     .flex_grow(38.0)
                     .flex_basis(px(0.0))
-                    .min_w(px(MULTI_TEXT_MIN))
+                    .min_w(px(0.0))
                     .child(Input::new(&inputs.note).w_full()),
             )
             // HEX
             .child(
-                div().w(px(MULTI_HEX_W)).flex_shrink_0().child(
+                div().w(px(widths.hex)).flex_shrink_0().child(
                     Checkbox::new(("multi-hex", index))
                         .checked(entry.hex)
                         .on_change(cx.listener(move |this, value, _, cx| {
@@ -1931,7 +2024,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             )
             // 新行
             .child(
-                div().w(px(MULTI_NEWLINE_W)).flex_shrink_0().child(
+                div().w(px(widths.newline)).flex_shrink_0().child(
                     Checkbox::new(("multi-newline", index))
                         .checked(entry.newline)
                         .on_change(cx.listener(move |this, value, _, cx| {
@@ -1946,7 +2039,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             // 延迟（倒计时进度条画在输入框下方）
             .child(
                 v_flex()
-                    .w(px(MULTI_DELAY_W))
+                    .w(px(widths.delay))
                     .flex_shrink_0()
                     .gap(px(1.0))
                     .child(Input::new(&inputs.delay).w_full())
@@ -1959,13 +2052,13 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
                                     .h(px(3.0))
                                     .w_full()
                                     .rounded_full()
-                                    .bg(active.bar.opacity(0.3))
+                                    .bg(countdown_colour.opacity(0.3))
                                     .child(
                                         div()
                                             .h_full()
                                             .w(relative(remaining))
                                             .rounded_full()
-                                            .bg(active.bar),
+                                            .bg(countdown_colour),
                                     ),
                             )
                         },
@@ -1973,7 +2066,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             )
             // 发送
             .child(
-                div().w(px(MULTI_SEND_W)).flex_shrink_0().child(
+                div().w(px(widths.send)).flex_shrink_0().child(
                     Button::new(("multi-send", index))
                         .label(tr("发送"))
                         .tooltip(if entry.newline {
@@ -1991,7 +2084,7 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
             )
             // 删除
             .child(
-                div().w(px(MULTI_DELETE_W)).flex_shrink_0().child(
+                div().w(px(widths.delete)).flex_shrink_0().child(
                     Button::new(("multi-delete", index))
                         .label("×")
                         .tooltip(tr("删除条目"))
@@ -2057,15 +2150,15 @@ fn multi_panel(app: &mut XcomApp, _window: &mut Window, cx: &mut Context<XcomApp
                         .items_center()
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(multi_header_cell(headers[0], MULTI_ENABLE_W, cx))
-                        .child(multi_header_cell(headers[1], MULTI_INDEX_W, cx))
+                        .child(multi_header_cell(headers[0], widths.enable, cx))
+                        .child(multi_header_cell(headers[1], widths.index, cx))
                         .child(multi_header_cell_flex(headers[2], 62.0, cx))
                         .child(multi_header_cell_flex(headers[3], 38.0, cx))
-                        .child(multi_header_cell(headers[4], MULTI_HEX_W, cx))
-                        .child(multi_header_cell(headers[5], MULTI_NEWLINE_W, cx))
-                        .child(multi_header_cell(headers[6], MULTI_DELAY_W, cx))
-                        .child(div().w(px(MULTI_SEND_W)).flex_shrink_0())
-                        .child(div().w(px(MULTI_DELETE_W)).flex_shrink_0()),
+                        .child(multi_header_cell(headers[4], widths.hex, cx))
+                        .child(multi_header_cell(headers[5], widths.newline, cx))
+                        .child(multi_header_cell(headers[6], widths.delay, cx))
+                        .child(div().w(px(widths.send)).flex_shrink_0())
+                        .child(div().w(px(widths.delete)).flex_shrink_0()),
                 )
                 .children(rows)
                 .when(entries_len == 0, |this| {
@@ -2590,6 +2683,41 @@ mod tests {
                 product: None,
             },
         }
+    }
+
+    /// The columns follow the interface font, and the 延迟 cell always fits the
+    /// largest value it accepts.
+    #[test]
+    fn the_multi_columns_follow_the_interface_font() {
+        let widths_at = |size: f32| {
+            // A stand-in for shaping: glyph widths grow with the font size.
+            MultiWidths::from_texts(|sample| sample.chars().count() as f32 * size * 0.6)
+        };
+        let small = widths_at(13.0);
+        let large = widths_at(24.0);
+        assert!(large.index > small.index, "{small:?} -> {large:?}");
+        assert!(large.delay > small.delay, "{small:?} -> {large:?}");
+        assert!(large.send > small.send, "{small:?} -> {large:?}");
+
+        // Whatever the font, 延迟 holds `3600000` and 发送 its own label.
+        for size in [13.0, 16.0, 24.0] {
+            let widths = widths_at(size);
+            let sample = super::MULTI_DELAY_SAMPLE.chars().count() as f32 * size * 0.6;
+            assert!(
+                widths.delay >= sample + super::MULTI_CELL_PAD - 0.01,
+                "{size}: the 延迟 cell clips its largest value"
+            );
+        }
+    }
+
+    /// The column is measured from the field's own bound, so the two cannot
+    /// drift apart.
+    #[test]
+    fn the_delay_sample_is_the_largest_value_the_field_accepts() {
+        assert_eq!(
+            crate::multi::MAX_DELAY_MS.to_string(),
+            super::MULTI_DELAY_SAMPLE
+        );
     }
 
     #[test]
