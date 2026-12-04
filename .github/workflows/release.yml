@@ -166,6 +166,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The tag's own message is the release note; `fetch-tags` is what
+          # makes it available here.
+          fetch-tags: true
 
       - name: Determine release tag
         id: tag
@@ -186,11 +190,23 @@ jobs:
       - name: List artifacts
         run: ls -lh artifacts/
 
+      # GitHub's generated notes pick the previous release by date, and this
+      # repository has a second line of tags on the gpui-kit branch: for an egui
+      # tag that "previous release" is the wrong side of the fork, so the notes
+      # read as if the branch reverted the other one.  The tag message says what
+      # the release is; use it instead.
+      - name: Collect the tag message
+        run: |
+          git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "XCOM (egui) ${GITHUB_REF_NAME}" > release-notes.md
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
           # This branch ships the egui UI; the tag alone would not say so.
           name: XCOM (egui) ${{ steps.tag.outputs.tag_name }}
-          generate_release_notes: true
+          body_path: release-notes.md
           files: artifacts/*.tar.gz
