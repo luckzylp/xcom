@@ -189,6 +189,20 @@ pub fn active_entry_colors(ctx: &egui::Context, mode: ThemeMode) -> ActiveEntryC
     }
 }
 
+/// Colour of the multi-send delay countdown bar.
+///
+/// Red rather than the accent `active_entry_colors().bar` uses: the bar is the
+/// one element that says a timer is running right now, and the row in flight
+/// already owns the accent.  Picked per theme for contrast against the panel,
+/// like the marker.
+pub fn countdown_color(ctx: &egui::Context, mode: ThemeMode) -> Color32 {
+    if is_dark(ctx, mode) {
+        Color32::from_rgb(0xFF, 0x6B, 0x6B)
+    } else {
+        Color32::from_rgb(0xC6, 0x28, 0x28)
+    }
+}
+
 /// The log palette in effect.
 pub fn log_palette(ctx: &egui::Context, mode: ThemeMode, over: LogColorOverride) -> LogPalette {
     let base = if is_dark(ctx, mode) {
@@ -400,6 +414,27 @@ mod tests {
             assert_ne!(
                 colours.bar, colours.wash,
                 "{mode:?}: the bar and the wash are different jobs"
+            );
+        }
+    }
+
+    #[test]
+    fn the_countdown_bar_stands_out_against_the_panel() {
+        let ctx = egui::Context::default();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let colour = countdown_color(&ctx, mode);
+            let panel = panel_background(is_dark(&ctx, mode));
+            let ratio = contrast(colour, panel);
+            assert!(
+                ratio >= 4.5,
+                "{mode:?}: the countdown bar only has a {ratio:.2}:1 contrast \
+                 against {panel:?}"
+            );
+            // Red, not the accent: the row in flight already owns the accent,
+            // so the countdown has to stay a different colour.
+            assert!(
+                colour.r() > colour.g() && colour.r() > colour.b(),
+                "{mode:?}: the countdown bar is not red ({colour:?})"
             );
         }
     }

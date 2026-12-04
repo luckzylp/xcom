@@ -170,7 +170,9 @@ impl MultiSend {
 
     /// Indices of the checked, non-empty entries, in list order.
     ///
-    /// Drives both the loop and the one-shot "send checked" action.
+    /// The send engine builds its own plan from the same rule; this stays as
+    /// the domain-level check the tests assert against.
+    #[cfg(test)]
     pub fn enabled_indices(&self) -> Vec<usize> {
         self.entries
             .iter()

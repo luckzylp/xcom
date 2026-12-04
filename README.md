@@ -315,11 +315,11 @@ Test coverage:
 - Protocol state machine: response, retransmission, file chunking and ordering;
 - **Real PTY loopback**: opening a device, sending/receiving bytes, write counters, re-opening, handshake lines — covering reader/writer threads and event channels;
 - **Headless UI layout**: using `Context::run_ui` to render a full frame, covering empty logs, both themes, all display modes, bilingual, narrow-window combinations, and asserting primitives are actually produced;
-- **Multi-send column widths**: asserting column widths grow as the panel widens and their sum never exceeds the panel width;
+- **Multi-send column widths**: asserting column widths grow as the panel widens and their sum never exceeds the panel width; text column widths are measured at the interface font, so a 3 600 000 ms delay and a large font never change the row and 删除 stays inside it;
 - **Loop count**: asserting that a configured N-count stops after N rounds, infinite loops don't stop, no checked entries causes a stop, and a round is paced by the last entry's own delay;
 - **Multi-send live settings**: asserting that editing a delay retimes the wait already running, that unchecking a row skips it on its current turn, and that a row checked mid-round joins the next round;
 - **Delay countdown**: asserting the countdown reads the entry's live delay and that the colour bar is actually laid out in the delay cell;
-- **One tick per eframe pass**: asserting `logic` (the minimized path) and `draw` together advance the sequence once, not twice;
+- **Send engine**: driving the state machine with `tick(now)` to assert the loop keeps sending without any UI frame, holds its position when the writer queue is full, and stops with a reason when the port closes;
 - **Config backward compatibility**: asserting that old config files missing new fields still load (otherwise all settings would silently reset);
 - **UI layer no untranslated text**: scanning `src/ui/`, any Chinese literal not wrapped in `tr()` causes the test to fail;
 - **Splitter drag**: simulating real pointer event sequences, asserting all three splitters can be dragged both ways, content changes accordingly, overflow is clamped, and sizes persist;
@@ -336,7 +336,8 @@ Test coverage:
 ```
 src/
   main.rs          Entry point, font installation
-  app.rs           App state, serial/timer event pump, shortcuts
+  app.rs           App state, serial event pump, engine events -> view, shortcuts
+  engine.rs        Send engine thread: multi-send loop, timed send, file, protocol
   logstore.rs      Receive log: byte stream → display lines (incremental, bounded, re-renderable)
   encoding.rs      Encoding table, auto-detector, streaming decoder
   hex.rs           Lenient hex parsing and formatting

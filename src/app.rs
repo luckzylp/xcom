@@ -7,10 +7,14 @@ use eframe::egui::Context;
 use encoding_rs::Encoding;
 
 use crate::encoding::{AutoDetector, EncodingId};
+use crate::engine::{
+    Command, EngineHandle, Event as EngineEvent, FileEnd, Finish, Inputs, MultiPlan, PlannedEntry,
+    TimedSend,
+};
 use crate::i18n::tr;
 use crate::logfile::LogFile;
 use crate::logstore::LogStore;
-use crate::protocol::{ProtocolEngine, ProtocolEvent};
+use crate::protocol::{ProtocolConfig, ProtocolEvent, TaskKind};
 use crate::serial::{PortWatcher, SerialEvent, SerialLink, Signals};
 use crate::settings::{FontSettings, Settings};
 use crate::ui::log_view::{self, LogViewOptions, LogViewState};
@@ -41,28 +45,29 @@ pub(crate) enum SideTab {
     Protocol,
 }
 
-/// A chunked background file transmission.
-pub(crate) struct FileSend {
+/// What the engine is doing with a file, for the panel.
+///
+/// The bytes live in the engine thread; the UI only needs enough to draw the
+/// progress bar and the abort button.
+pub(crate) struct FileSendView {
     pub path: String,
-    pub data: Vec<u8>,
-    pub offset: usize,
-    /// Bytes per tick, smoothed to avoid starving the UI.
-    pub chunk: usize,
-    pub last: Instant,
+    /// Bytes handed to the writer so far.
+    pub sent: usize,
+    pub total: usize,
 }
 
-impl FileSend {
+impl FileSendView {
     /// Bytes still to send.
     pub fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.offset)
+        self.total.saturating_sub(self.sent)
     }
 
     /// Completion in `0.0..=1.0`.
     pub fn progress(&self) -> f32 {
-        if self.data.is_empty() {
+        if self.total == 0 {
             1.0
         } else {
-            self.offset as f32 / self.data.len() as f32
+            self.sent as f32 / self.total as f32
         }
     }
 }
@@ -83,30 +88,6 @@ pub(crate) enum MultiSendOutcome {
     Sent,
     Skipped,
     Refused,
-}
-
-/// A multi-send sequence in progress.
-///
-/// Entries are sent one at a time, with each entry's own delay applied after
-/// it — including the last entry of a round, before the next round begins.
-/// Pacing the sequence this way is what lets a device answer between entries.
-///
-/// Only the membership of the current round is held here.  Every parameter of
-/// an entry — content, HEX, newline, delay and the checked flag — is read from
-/// the settings when the entry is about to go out, and the queue is rebuilt
-/// from the checked set when a round starts, so edits made during a run take
-/// effect on the next cycle instead of being frozen at the start.
-pub(crate) struct MultiRun {
-    queue: Vec<usize>,
-    position: usize,
-    /// The entry sent most recently; see [`SentEntry`].
-    last_sent: Option<SentEntry>,
-    /// When the next entry may go out.
-    next_at: Instant,
-    /// The delay interval currently running, if any.
-    wait: Option<DelayWait>,
-    /// Whether to start another round after this one.
-    looping: bool,
 }
 
 /// The per-entry delay the running multi-send is waiting out.
@@ -179,18 +160,31 @@ pub struct XcomApp {
 
     pub(crate) messages: Vec<Message>,
 
-    /// 定时发送 bookkeeping.
-    pub(crate) last_timed_send: Option<Instant>,
-    /// The running multi-send sequence, if any.
-    pub(crate) multi_run: Option<MultiRun>,
+    /// The send engine: every timed transmission runs on its own thread.
+    pub(crate) engine: EngineHandle,
+    /// Whether the engine inputs need rebuilding from the settings.
+    engine_dirty: bool,
+    /// Whether the engine has the current writer attached.
+    engine_link_open: bool,
+    /// The protocol-panel visibility the engine was last told about.
+    engine_protocol_visible: bool,
+    /// Whether a multi-send run is under way, as the engine reported it.
+    pub(crate) multi_active: bool,
+    /// The delay the run is waiting out, as the engine reported it.
+    pub(crate) multi_wait: Option<DelayWait>,
+    /// The entry the run sent most recently, as the engine reported it.
+    pub(crate) multi_sent: Option<SentEntry>,
     /// Completed passes of the multi-send loop, for the configured limit.
     pub(crate) multi_cycles: u32,
-    /// Chunked file transmission.
-    pub(crate) file_send: Option<FileSend>,
+    /// The file the engine is streaming, for the progress bar.
+    pub(crate) file_send: Option<FileSendView>,
 
-    pub(crate) protocol: ProtocolEngine,
     pub(crate) protocol_log: Vec<ProtocolLogLine>,
     pub(crate) protocol_progress: Option<(usize, usize)>,
+    /// Whether a protocol transfer is running, as the engine reported it.
+    pub(crate) protocol_running: bool,
+    /// Which protocol transfer is running.
+    pub(crate) protocol_task: Option<TaskKind>,
 
     pub(crate) side_tab: SideTab,
     pub(crate) show_about: bool,
@@ -221,13 +215,12 @@ pub struct XcomApp {
     /// Deferred settings write.
     settings_dirty: bool,
     last_save: Instant,
-    /// Whether `App::logic` already ticked the non-UI work for the pass that
-    /// `App::ui` is now drawing.
+    /// Whether `App::logic` already pumped for the pass that `App::ui` is now
+    /// drawing.
     ///
     /// eframe calls `logic` and then `ui` for every visible pass, but only
-    /// `logic` while the window is minimized or occluded.  It has to happen in
-    /// both places (a minimized window used to stop the loop on Linux) without
-    /// running the timers twice in a visible pass.
+    /// `logic` when it considers the window hidden.  Pumping from both keeps
+    /// the view current either way without doing the work twice per pass.
     logic_ticked: bool,
     /// Set when the CJK font is missing so the warning is emitted once.
     font_warning_shown: bool,
@@ -293,13 +286,19 @@ impl XcomApp {
             pending_rx: Vec::new(),
             show_paused: false,
             messages: Vec::new(),
-            last_timed_send: None,
-            multi_run: None,
+            engine: EngineHandle::spawn(),
+            engine_dirty: true,
+            engine_link_open: false,
+            engine_protocol_visible: false,
+            multi_active: false,
+            multi_wait: None,
+            multi_sent: None,
             multi_cycles: 0,
             file_send: None,
-            protocol: ProtocolEngine::new(crate::protocol::ProtocolConfig::default(), 115200),
             protocol_log: Vec::new(),
             protocol_progress: None,
+            protocol_running: false,
+            protocol_task: None,
             side_tab: SideTab::Multi,
             show_about: false,
             show_font_settings: false,
@@ -321,7 +320,12 @@ impl XcomApp {
             pending_splitters: Vec::new(),
         };
 
-        app.protocol = ProtocolEngine::new(app.settings.protocol.clone(), app.settings.serial.baud);
+        app.engine.send(crate::engine::Command::ProtocolConfig(
+            app.settings.protocol.clone(),
+        ));
+        app.engine.send(crate::engine::Command::ProtocolBaud(
+            app.settings.serial.baud,
+        ));
         app.log
             .set_limits(app.settings.max_rows, app.settings.max_raw);
         app.log.set_options(app.settings.display);
@@ -512,7 +516,9 @@ impl XcomApp {
                 self.auto.reset();
                 let encoding = self.effective_encoding();
                 self.log.set_encoding(encoding);
-                self.protocol.set_baud(self.settings.serial.baud);
+                self.sync_engine_link();
+                self.engine
+                    .send(Command::ProtocolBaud(self.settings.serial.baud));
                 let summary = self.settings.serial.summary();
                 let port = self.settings.serial.port.clone();
                 self.open_port_enumerated = self.ports.find(&port).is_some();
@@ -524,10 +530,9 @@ impl XcomApp {
     }
 
     pub(crate) fn close_port(&mut self) {
-        if let Some(kind) = self.protocol.task_kind() {
-            self.protocol.stop(tr("串口已关闭"));
-            self.info(crate::i18n::tr1("已停止{}", tr(kind.label())));
-        }
+        self.engine.set_link_open(false);
+        self.engine.send(Command::Writer(None));
+        self.engine_link_open = false;
         let was_open = self.link.is_open();
         self.link.close();
         self.open_port_enumerated = false;
@@ -604,23 +609,13 @@ impl XcomApp {
         self.log.append_sent(bytes, now);
     }
 
-    /// Queue raw bytes, reporting a failure through the status bar.
-    pub(crate) fn send_bytes(&mut self, bytes: Vec<u8>, what: &str) {
-        if !self.link.is_open() {
-            self.error(crate::i18n::tr1("串口未打开，无法{}", what));
-            return;
-        }
-        if let Err(err) = self.link.send(bytes) {
-            self.error(err);
-        }
-    }
-
     /// Begin sending a file over the plain serial link.
     pub(crate) fn start_file_send(&mut self, path: PathBuf) {
         if !self.link.is_open() {
             self.error(tr("串口未打开"));
             return;
         }
+        self.sync_engine_link();
         match std::fs::read(&path) {
             Ok(data) if data.is_empty() => self.warn(tr("文件为空，未发送")),
             Ok(data) => {
@@ -630,12 +625,14 @@ impl XcomApp {
                     &name,
                     data.len(),
                 ));
-                self.file_send = Some(FileSend {
-                    path: name,
-                    data,
-                    offset: 0,
+                self.engine.send(Command::StartFile {
+                    data: data.clone(),
                     chunk: 1024,
-                    last: Instant::now(),
+                });
+                self.file_send = Some(FileSendView {
+                    path: name,
+                    sent: 0,
+                    total: data.len(),
                 });
             }
             Err(err) => self.error(crate::i18n::tr1("读取文件失败: {}", err)),
@@ -644,13 +641,9 @@ impl XcomApp {
 
     /// Abort an in-progress file transmission.
     pub(crate) fn abort_file_send(&mut self) {
-        if let Some(send) = self.file_send.take() {
-            let remaining = send.remaining();
-            self.warn(crate::i18n::tr2(
-                "已终止文件发送（{}，剩余 {} 字节）",
-                &send.path,
-                remaining,
-            ));
+        if self.file_send.is_some() {
+            // The engine reports the stop, so the message carries the path.
+            self.engine.send(Command::AbortFile);
         }
     }
 
@@ -752,8 +745,19 @@ impl XcomApp {
         self.mark_settings_dirty();
     }
 
+    /// Tell the engine its inputs changed, without scheduling a settings write.
+    ///
+    /// Run states (定时发送, the send buffer the timed payload is built from)
+    /// are not persisted, but the engine still has to see them.
+    pub(crate) fn touch_engine_inputs(&mut self) {
+        self.engine_dirty = true;
+    }
+
     pub(crate) fn mark_settings_dirty(&mut self) {
         self.settings_dirty = true;
+        // The engine runs from a snapshot of the settings, so any change has
+        // to be handed over before it is allowed to matter.
+        self.engine_dirty = true;
     }
 
     /// Persist settings if something changed and the user paused interacting.
@@ -783,17 +787,16 @@ impl XcomApp {
 
     // -- event pumping ------------------------------------------------------
 
-    /// Run the non-UI work for one eframe pass.
+    /// Collect what happened since the last pass.
     ///
     /// eframe calls [`eframe::App::logic`] before every UI pass, and calls only
-    /// `logic` while the window is minimized or occluded.  Timed work
-    /// therefore lives here: with the pumping in `App::ui` alone, a minimized
-    /// window ran no pass at all and the multi-send loop silently stopped on
-    /// Linux, where a minimized window receives no redraws.
+    /// `logic` while it believes the window is hidden.  Nothing time-critical
+    /// depends on this any more — the send engine has its own thread — so this
+    /// only drains the serial link and the engine's events into view state.
     pub(crate) fn logic_tick(&mut self, ctx: &Context) {
         self.logic_ticked = true;
         self.pump_serial(ctx);
-        self.pump_timers(ctx);
+        self.pump_engine(ctx);
     }
 
     /// Drain the serial link and route bytes to the log and protocol engine.
@@ -813,7 +816,6 @@ impl XcomApp {
             self.select_default_port();
         }
 
-        let now = Instant::now();
         let epoch_ms = chrono::Local::now().timestamp_millis();
         let mut saw_data = false;
 
@@ -853,8 +855,8 @@ impl XcomApp {
             } else {
                 self.ingest(&rx_buf, epoch_ms);
             }
-            if self.protocol.is_running() || self.protocol_panel_visible() {
-                self.protocol.on_bytes(&rx_buf, now);
+            if self.protocol_running || self.protocol_panel_visible() {
+                self.engine.send(Command::ProtocolRx(rx_buf.clone()));
             }
         }
 
@@ -904,89 +906,212 @@ impl XcomApp {
         }
     }
 
-    /// Drive the timed send, multi-send loop, file transmission and protocol
-    /// state machine.
-    fn pump_timers(&mut self, ctx: &Context) {
-        let now = Instant::now();
+    /// Drain what the send engine reported since the last pass.
+    ///
+    /// The engine runs on its own thread: this is bookkeeping for the view, so
+    /// a stalled window cannot stop the timed work any more.  Only painting —
+    /// the countdown bar, the file progress — still needs frames.
+    fn pump_engine(&mut self, ctx: &Context) {
+        self.sync_engine_link();
+        // Which tab is on screen decides whether the protocol engine delimits
+        // unsolicited frames, and that is not a persisted setting.
+        let protocol_visible = self.protocol_panel_visible();
+        if protocol_visible != self.engine_protocol_visible {
+            self.engine_protocol_visible = protocol_visible;
+            self.engine_dirty = true;
+        }
+        self.sync_engine_inputs();
+        for event in self.engine.poll() {
+            self.apply_engine_event(event);
+        }
+        if self.multi_wait.is_some() {
+            ctx.request_repaint_after(COUNTDOWN_REPAINT);
+        }
+        if self.file_send.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
 
-        // 定时发送
-        if self.settings.send.timed && self.link.is_open() {
-            let period = Duration::from_millis(self.settings.send.period_ms.max(1));
-            let due = self
-                .last_timed_send
-                .is_none_or(|last| now.duration_since(last) >= period);
-            if due {
-                self.last_timed_send = Some(now);
-                self.send_once();
-            }
-            ctx.request_repaint_after(Duration::from_millis(10));
+    /// Hand the engine the writer of an open port, and take it back on close.
+    ///
+    /// The engine gets a clone of the writer queue, so it can send without the
+    /// UI thread; the flag it checks is set synchronously in `close_port`, so
+    /// no write can slip into a queue whose writer is gone.
+    fn sync_engine_link(&mut self) {
+        let open = self.link.is_open();
+        if open == self.engine_link_open {
+            return;
+        }
+        self.engine_link_open = open;
+        self.engine.set_link_open(open);
+        self.engine.send(Command::Writer(if open {
+            self.link.writer()
         } else {
-            self.last_timed_send = None;
-        }
-
-        // 多条发送: driven by the sequence so per-entry delays apply.
-        self.pump_multi(ctx, now);
-
-        // Chunked file transmission
-        self.pump_file_send(ctx, now);
-
-        // Protocol transfer
-        self.pump_protocol(ctx, now);
+            None
+        }));
     }
 
-    fn pump_file_send(&mut self, ctx: &Context, now: Instant) {
-        // Gather everything needed before mutating, so no borrows overlap.
-        let Some(send) = self.file_send.as_ref() else {
-            return;
-        };
-        let connected = self.link.is_open();
-        let due = now.duration_since(send.last) >= Duration::from_millis(2);
-        let remaining = send.remaining();
-        let offset = send.offset;
-        let total = send.data.len();
-        let end = (offset + send.chunk).min(total);
-        let chunk = send.data[offset..end].to_vec();
-
-        if !connected {
-            self.file_send = None;
-            self.warn(tr("串口已关闭，文件发送中止"));
+    /// Rebuild the engine's snapshot of the settings when they changed.
+    fn sync_engine_inputs(&mut self) {
+        if !self.engine_dirty {
             return;
         }
-        if remaining == 0 {
-            self.file_send = None;
-            self.ok(crate::i18n::tr1("文件发送完成（{} 字节）", total));
-            return;
-        }
-        if !due {
-            ctx.request_repaint_after(Duration::from_millis(2));
-            return;
-        }
-
-        if let Some(state) = self.file_send.as_mut() {
-            state.last = now;
-            state.offset = end;
-        }
-        if let Err(err) = self.link.send(chunk) {
-            self.error(err);
-            self.file_send = None;
-            return;
-        }
-        ctx.request_repaint_after(Duration::from_millis(2));
-    }
-
-    fn pump_protocol(&mut self, ctx: &Context, now: Instant) {
-        if !self.protocol.is_running() {
-            // Still let the engine delimit and report unsolicited frames.
-            if self.protocol_panel_visible() {
-                let _ = self.protocol.tick(now);
-                self.drain_protocol_events();
+        self.engine_dirty = false;
+        let timed = match self.build_timed_send() {
+            Ok(timed) => timed,
+            Err(error) => {
+                // A payload that cannot be encoded would otherwise just stop
+                // 定时发送 with nothing on screen to say why.
+                self.error(error);
+                None
             }
-            return;
+        };
+        let inputs = Inputs {
+            multi: self.build_multi_plan(),
+            timed,
+            protocol_visible: self.protocol_panel_visible(),
+        };
+        self.engine.send(Command::Sync(Box::new(inputs)));
+    }
+
+    /// The multi-send list, encoded for the engine.
+    ///
+    /// Entries the engine may have to skip keep their reason here: encoding
+    /// happens while the UI still has the text, and the engine reports the
+    /// failure when that entry's turn comes.
+    fn build_multi_plan(&self) -> MultiPlan {
+        let entries = self
+            .settings
+            .multi
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let sendable = entry.is_sendable();
+                let (encoded, error) = if sendable {
+                    match self.settings.multi.encode_entry(entry) {
+                        Ok(bytes) => (Some(bytes), None),
+                        Err(error) => (None, Some(error)),
+                    }
+                } else {
+                    (None, None)
+                };
+                PlannedEntry {
+                    index,
+                    sendable,
+                    encoded,
+                    error,
+                    delay_ms: entry.delay_ms,
+                    enabled: entry.enabled,
+                }
+            })
+            .collect();
+        MultiPlan {
+            entries,
+            loop_count: self.settings.multi.loop_count,
         }
-        if let Some(bytes) = self.protocol.tick(now) {
-            let sequence = self.protocol.outstanding_sequence().unwrap_or(0);
-            let attempt = self.protocol.outstanding_attempt().unwrap_or(1);
-            self.log_protocol(
+    }
+
+    /// 定时发送 as the engine needs it: the payload and its period.
+    fn build_timed_send(&self) -> Result<Option<TimedSend>, String> {
+        if !self.settings.send.timed || !self.link.is_open() {
+            return Ok(None);
+        }
+        let bytes = self.build_payload()?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(TimedSend {
+            period: Duration::from_millis(self.settings.send.period_ms.max(1)),
+            bytes,
+        }))
+    }
+
+    fn apply_engine_event(&mut self, event: EngineEvent) {
+        match event {
+            EngineEvent::MultiSent {
+                index,
+                ordinal,
+                round_len,
+                bytes,
+            } => {
+                self.echo_sent(&bytes);
+                self.multi_active = true;
+                self.multi_sent = Some(SentEntry {
+                    index,
+                    ordinal,
+                    round_len,
+                });
+            }
+            EngineEvent::MultiFailed { index, error } => {
+                self.error(crate::i18n::tr2("条目 {} 编码失败: {}", index, error));
+            }
+            EngineEvent::MultiWaiting { index, started_at } => {
+                self.multi_wait = Some(DelayWait { index, started_at });
+            }
+            EngineEvent::MultiCycle { cycles } => self.multi_cycles = cycles,
+            EngineEvent::MultiFinished {
+                cycles,
+                sent,
+                reason,
+            } => {
+                self.multi_active = false;
+                self.multi_wait = None;
+                self.multi_sent = None;
+                self.multi_cycles = 0;
+                match reason {
+                    Finish::Completed => {
+                        self.ok(crate::i18n::tr1("已发送 {} 条已勾选条目", sent));
+                    }
+                    Finish::LimitReached => {
+                        self.settings.multi.loop_enabled = false;
+                        self.mark_settings_dirty();
+                        self.ok(crate::i18n::tr1("循环发送已完成 {} 次", cycles));
+                    }
+                    Finish::NoEntries => {
+                        self.settings.multi.loop_enabled = false;
+                        self.mark_settings_dirty();
+                        self.warn(tr("没有已勾选的发送条目"));
+                    }
+                    Finish::LinkClosed => {
+                        self.settings.multi.loop_enabled = false;
+                        self.mark_settings_dirty();
+                        self.warn(tr("串口已关闭，多条发送已停止"));
+                    }
+                    // The caller that stopped it has already said why.
+                    Finish::Stopped => {
+                        self.settings.multi.loop_enabled = false;
+                        self.mark_settings_dirty();
+                    }
+                }
+            }
+            EngineEvent::TimedSent { bytes } => self.echo_sent(&bytes),
+            EngineEvent::FileProgress { sent, total } => {
+                if let Some(view) = self.file_send.as_mut() {
+                    view.sent = sent;
+                    view.total = total;
+                }
+            }
+            EngineEvent::FileFinished { total } => {
+                self.file_send = None;
+                self.ok(crate::i18n::tr1("文件发送完成（{} 字节）", total));
+            }
+            EngineEvent::FileStopped { reason } => {
+                let done = self.file_send.take();
+                match (reason, done) {
+                    (FileEnd::Aborted, Some(view)) => self.warn(crate::i18n::tr2(
+                        "已终止文件发送（{}，剩余 {} 字节）",
+                        &view.path,
+                        view.remaining(),
+                    )),
+                    _ => self.warn(tr("串口已关闭，文件发送中止")),
+                }
+            }
+            EngineEvent::ProtocolWrite {
+                bytes,
+                sequence,
+                attempt,
+            } => self.log_protocol(
                 Level::Info,
                 crate::i18n::tr3(
                     "→ 帧 #{}（第 {} 次）: {}",
@@ -994,63 +1119,87 @@ impl XcomApp {
                     attempt,
                     crate::hex::to_hex_string(&bytes, true),
                 ),
-            );
-            self.send_bytes(bytes, tr("发送协议帧"));
+            ),
+            EngineEvent::Protocol(event) => self.apply_protocol_event(event),
+            EngineEvent::ProtocolState { running, task } => {
+                self.protocol_running = running;
+                self.protocol_task = task;
+                if !running {
+                    self.protocol_progress = None;
+                }
+            }
+            EngineEvent::WriteRefused { error, .. } => self.error(error),
         }
-        self.drain_protocol_events();
-        ctx.request_repaint_after(Duration::from_millis(5));
     }
 
-    fn drain_protocol_events(&mut self) {
-        for event in self.protocol.drain_events() {
-            match event {
-                ProtocolEvent::Sent { .. } | ProtocolEvent::Retransmit { .. } => {
-                    // Already reported at the transmit site with full bytes.
-                }
-                ProtocolEvent::Acknowledged {
-                    sequence, attempt, ..
-                } => {
-                    self.protocol_progress = None;
-                    self.log_protocol(
-                        Level::Success,
-                        crate::i18n::tr2("✓ 收到应答 #{}（第 {} 次尝试）", sequence, attempt),
-                    );
-                }
-                ProtocolEvent::NoResponse { sequence } => {
-                    self.protocol_progress = None;
-                    self.log_protocol(
-                        Level::Error,
-                        crate::i18n::tr1("✗ 帧 #{} 设备无响应，已停止发送", sequence),
-                    );
-                }
-                ProtocolEvent::Response { frame } => {
-                    let text = self.format_protocol_frame(&frame);
-                    self.log_protocol(Level::Info, format!("← {text}"));
-                }
-                ProtocolEvent::Malformed { bytes, error } => {
-                    self.log_protocol(
-                        Level::Warning,
-                        crate::i18n::tr2(
-                            "← 无效响应 [{}]：{}",
-                            crate::hex::to_hex_string(&bytes, true),
-                            error,
-                        ),
-                    );
-                }
-                ProtocolEvent::FileProgress { sent, total } => {
-                    self.protocol_progress = Some((sent, total));
-                }
-                ProtocolEvent::FileFinished { total } => {
-                    self.protocol_progress = None;
-                    self.log_protocol(
-                        Level::Success,
-                        crate::i18n::tr1("文件传输完成，共 {} 字节", total),
-                    );
-                }
-                ProtocolEvent::Stopped(reason) => {
-                    self.protocol_progress = None;
-                    self.log_protocol(Level::Warning, reason);
-                }
+    /// Push new protocol settings to the engine.
+    pub(crate) fn set_protocol_config(&mut self, config: ProtocolConfig) {
+        self.engine.send(Command::ProtocolConfig(config));
+    }
+
+    /// Start a protocol transfer.
+    pub(crate) fn start_protocol(&mut self, kind: TaskKind, data: Vec<u8>) {
+        self.sync_engine_link();
+        self.engine.send(Command::ProtocolStart {
+            kind,
+            data,
+            now: Instant::now(),
+        });
+    }
+
+    /// Stop the running protocol transfer.
+    pub(crate) fn stop_protocol(&mut self, reason: &str) {
+        self.engine.send(Command::ProtocolStop(reason.to_owned()));
+    }
+
+    fn apply_protocol_event(&mut self, event: ProtocolEvent) {
+        match event {
+            ProtocolEvent::Sent { .. } | ProtocolEvent::Retransmit { .. } => {
+                // Already reported by the engine as `ProtocolWrite`.
+            }
+            ProtocolEvent::Acknowledged {
+                sequence, attempt, ..
+            } => {
+                self.protocol_progress = None;
+                self.log_protocol(
+                    Level::Success,
+                    crate::i18n::tr2("✓ 收到应答 #{}（第 {} 次尝试）", sequence, attempt),
+                );
+            }
+            ProtocolEvent::NoResponse { sequence } => {
+                self.protocol_progress = None;
+                self.log_protocol(
+                    Level::Error,
+                    crate::i18n::tr1("✗ 帧 #{} 设备无响应，已停止发送", sequence),
+                );
+            }
+            ProtocolEvent::Response { frame } => {
+                let text = self.format_protocol_frame(&frame);
+                self.log_protocol(Level::Info, format!("← {text}"));
+            }
+            ProtocolEvent::Malformed { bytes, error } => {
+                self.log_protocol(
+                    Level::Warning,
+                    crate::i18n::tr2(
+                        "← 无效响应 [{}]：{}",
+                        crate::hex::to_hex_string(&bytes, true),
+                        error,
+                    ),
+                );
+            }
+            ProtocolEvent::FileProgress { sent, total } => {
+                self.protocol_progress = Some((sent, total));
+            }
+            ProtocolEvent::FileFinished { total } => {
+                self.protocol_progress = None;
+                self.log_protocol(
+                    Level::Success,
+                    crate::i18n::tr1("文件传输完成，共 {} 字节", total),
+                );
+            }
+            ProtocolEvent::Stopped(reason) => {
+                self.protocol_progress = None;
+                self.log_protocol(Level::Warning, reason);
             }
         }
     }
@@ -1082,25 +1231,26 @@ impl XcomApp {
         }
     }
 
-    /// Start sending every checked entry in the pool, in order.
+    /// Start sending every checked entry, in order.
     ///
     /// `looping` repeats the sequence until stopped or the configured pass
-    /// limit is reached; each entry's own delay paces it.
-    pub(crate) fn start_multi_run(&mut self, looping: bool, now: Instant) {
-        let queue = self.settings.multi.enabled_indices();
-        if queue.is_empty() {
-            self.warn(tr("没有已勾选的发送条目"));
+    /// limit is reached; each entry's own delay paces it.  The engine owns the
+    /// run from here on, so minimising the window no longer pauses it.
+    pub(crate) fn start_multi_run(&mut self, looping: bool) {
+        if !self.link.is_open() {
+            self.error(tr("串口未打开"));
             self.settings.multi.loop_enabled = false;
             return;
         }
+        self.sync_engine_link();
+        self.sync_engine_inputs();
+        self.multi_active = true;
+        self.multi_wait = None;
+        self.multi_sent = None;
         self.multi_cycles = 0;
-        self.multi_run = Some(MultiRun {
-            queue,
-            position: 0,
-            last_sent: None,
-            next_at: now,
-            wait: None,
+        self.engine.send(Command::StartMulti {
             looping,
+            now: Instant::now(),
         });
     }
 
@@ -1110,28 +1260,29 @@ impl XcomApp {
     /// run clears it too — otherwise the box stays ticked after the port is
     /// closed and reads as "still looping" with nothing running.
     pub(crate) fn stop_multi_run(&mut self, level: Level, reason: &str) {
-        if self.multi_run.take().is_some() {
+        if self.multi_active {
+            self.engine.send(Command::StopMulti);
             self.settings.multi.loop_enabled = false;
             self.message(level, reason.to_owned());
         }
     }
 
     pub(crate) fn multi_run_active(&self) -> bool {
-        self.multi_run.is_some()
+        self.multi_active
     }
 
     /// The entry the running multi-send sent most recently, if any.
     pub(crate) fn multi_run_sent(&self) -> Option<SentEntry> {
-        self.multi_run.as_ref().and_then(|run| run.last_sent)
+        self.multi_sent
     }
 
     /// The delay countdown the running multi-send is in, if any.
     ///
     /// The duration comes from the entry's live `delay_ms` on every call, so
     /// editing the field while the run waits retimes the bar in the same frame
-    /// and matches the deadline `pump_multi` computes.
+    /// and matches the deadline the engine computed.
     pub(crate) fn multi_delay_countdown(&self, now: Instant) -> Option<MultiCountdown> {
-        let wait = self.multi_run.as_ref()?.wait.as_ref()?;
+        let wait = self.multi_wait.as_ref()?;
         let total_ms = self.settings.multi.delay_after(wait.index);
         if total_ms == 0 {
             return None;
@@ -1143,144 +1294,6 @@ impl XcomApp {
             remaining: remaining.as_secs_f32() / total.as_secs_f32(),
             remaining_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
         })
-    }
-
-    /// Advance the running sequence.  Sends at most one entry per call.
-    fn pump_multi(&mut self, ctx: &Context, now: Instant) {
-        let Some(run) = self.multi_run.as_ref() else {
-            return;
-        };
-        if !self.link.is_open() {
-            self.stop_multi_run(Level::Warning, tr("串口已关闭，多条发送已停止"));
-            return;
-        }
-
-        // The wait is derived from the entry's *current* delay on every pass,
-        // never from a duration captured when it was scheduled: editing 延迟
-        // while the run waits retimes the wait already in progress, and the
-        // countdown bar reads the same value.
-        let due = match run.wait.as_ref() {
-            Some(wait) => {
-                wait.started_at + Duration::from_millis(self.settings.multi.delay_after(wait.index))
-            }
-            None => run.next_at,
-        };
-        if now < due {
-            if let Some(run) = self.multi_run.as_mut() {
-                run.next_at = due;
-            }
-            // Repaint often enough for the countdown to move; eframe throttles
-            // this while the window is minimized, but still calls `logic`.
-            ctx.request_repaint_after((due - now).min(COUNTDOWN_REPAINT));
-            return;
-        }
-
-        // Copy out what the send needs, then let go of the borrow.
-        let run = self.multi_run.as_ref().expect("checked above");
-        let index = run.queue[run.position];
-        let position = run.position;
-        let end_of_round = position + 1 == run.queue.len();
-        let queue_len = run.queue.len();
-        let looping = run.looping;
-
-        // An entry unchecked while the run is under way is skipped from the
-        // moment its turn comes; the next round also stops including it.
-        let outcome = if self
-            .settings
-            .multi
-            .entry(index)
-            .is_some_and(|entry| entry.enabled)
-        {
-            self.send_multi_entry(index, true)
-        } else {
-            MultiSendOutcome::Skipped
-        };
-        let delay = Duration::from_millis(self.settings.multi.delay_after(index));
-
-        // `Refused` (the writer queue is saturated) holds the position so the
-        // entry is retried once the writer drains, instead of being skipped.
-        // `Sent` and `Skipped` both advance: a round is complete once we move
-        // past its last entry, whether or not that entry went out.
-        let advanced = !matches!(outcome, MultiSendOutcome::Refused);
-
-        let mut stop_looping = false;
-        let mut no_entries_left = false;
-        let mut next_round: Option<Vec<usize>> = None;
-        if advanced && end_of_round && looping {
-            self.multi_cycles += 1;
-            if self
-                .settings
-                .multi
-                .loop_count
-                .is_some_and(|limit| self.multi_cycles >= limit)
-            {
-                stop_looping = true;
-            } else {
-                // A new round re-reads the checked set, so entries checked or
-                // unchecked during the finished round take effect now.
-                let queue = self.settings.multi.enabled_indices();
-                if queue.is_empty() {
-                    no_entries_left = true;
-                } else {
-                    next_round = Some(queue);
-                }
-            }
-        }
-
-        if stop_looping {
-            // Report the passes actually completed: the limit can be lowered
-            // below the progress already made, so it is not the same number.
-            let completed = self.multi_cycles;
-            self.multi_run = None;
-            self.settings.multi.loop_enabled = false;
-            self.multi_cycles = 0;
-            self.mark_settings_dirty();
-            let message = crate::i18n::tr1("循环发送已完成 {} 次", completed);
-            self.ok(message);
-            return;
-        }
-        if no_entries_left {
-            self.stop_multi_run(Level::Warning, tr("没有已勾选的发送条目"));
-            return;
-        }
-
-        if let Some(run) = self.multi_run.as_mut() {
-            if matches!(outcome, MultiSendOutcome::Sent) {
-                run.last_sent = Some(SentEntry {
-                    index,
-                    ordinal: position + 1,
-                    round_len: queue_len,
-                });
-            }
-            if advanced {
-                match next_round {
-                    Some(queue) => {
-                        run.queue = queue;
-                        run.position = 0;
-                    }
-                    // A round wraps after its last entry, but the last entry's
-                    // own delay still applies — there is no separate round gap.
-                    None => run.position = if end_of_round { 0 } else { position + 1 },
-                }
-                run.wait = Some(DelayWait {
-                    index,
-                    started_at: now,
-                });
-                run.next_at = now + delay;
-            } else {
-                // Queue saturated: nudge the next attempt just far enough
-                // ahead that the run does not spin at the UI frame rate.
-                run.wait = None;
-                run.next_at = now + Duration::from_millis(5);
-            }
-        }
-
-        if advanced && end_of_round && !looping {
-            self.multi_run = None;
-            let message = crate::i18n::tr1("已发送 {} 条已勾选条目", queue_len);
-            self.ok(message);
-        }
-        ctx.request_repaint_after(Duration::from_millis(5));
     }
 
     /// Encode and send one multi-send entry by its global index.
@@ -1383,9 +1396,9 @@ impl XcomApp {
 }
 
 impl eframe::App for XcomApp {
-    /// eframe runs this before each UI pass, and on its own while the window
-    /// is minimized or occluded.  The timers and the serial pump have to run
-    /// here or a minimized window pauses them.
+    /// eframe runs this before each UI pass, and on its own while it believes
+    /// the window is hidden.  Only view bookkeeping lives here: the send
+    /// engine runs on its own thread whatever the window is doing.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.logic_tick(ctx);
     }
@@ -1605,6 +1618,40 @@ mod layout_tests {
         });
         output.textures_delta.clear();
         slot.get()
+    }
+
+    /// Same lay-out as [`full_frame`], but returns what was painted.
+    ///
+    /// Tests that care about a colour cannot go through the screen: nothing is
+    /// rasterised headlessly, so the paint list is the ground truth.
+    fn full_frame_shapes(
+        ctx: &egui::Context,
+        app: &mut XcomApp,
+        raw: egui::RawInput,
+    ) -> Vec<egui::Shape> {
+        crate::fonts::install_default_families(ctx);
+        let mut output = ctx.run_ui(raw, |ui| {
+            panels::menu_bar(app, ui);
+            panels::status_bar(app, ui);
+            panels::left_panel(app, ui);
+            panels::tool_panel(app, ui);
+            panels::center_panel(app, ui);
+            panels::apply_splitters(app, ui);
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect()
+    }
+
+    /// Whether any filled rectangle in `shapes` covers `rect` in `colour`.
+    fn paints_rect(shapes: &[egui::Shape], rect: egui::Rect, colour: egui::Color32) -> bool {
+        shapes.iter().any(|shape| match shape {
+            egui::Shape::Rect(painted) => painted.fill == colour && painted.rect.intersects(rect),
+            _ => false,
+        })
     }
 
     /// Press at `from`, drag to `to`, release.  Every frame lays out the real
@@ -2948,6 +2995,66 @@ mod layout_tests {
         );
     }
 
+    /// The engine's job: a run must not need UI passes at all.
+    ///
+    /// This is the minimized-window case on Wayland, where the compositor
+    /// stops presenting so no frame is ever drawn: the bytes still have to go
+    /// out.  Nothing here renders a frame after the run starts.
+    #[test]
+    #[cfg(unix)]
+    fn a_run_keeps_sending_without_any_ui_pass() {
+        let Some(mut pty) = TestPty::open() else {
+            eprintln!("skipping: openpty unavailable");
+            return;
+        };
+        let mut app = XcomApp::headless(crate::settings::Settings::default());
+        app.settings.serial.port = pty.slave_path.clone();
+        if let Err(e) = app.link.open(&app.settings.serial) {
+            eprintln!("skipping: cannot open serial port: {e}");
+            return;
+        }
+        arm(&mut app, &[("A", 0), ("B", 0)]);
+
+        app.start_multi_run(false);
+        let got = pty.read_available(Duration::from_millis(600));
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "AB",
+            "the run stalled without frames"
+        );
+    }
+
+    /// What the engine reports is what the panel draws: the marker, the echo
+    /// and the countdown all come from events, not from the old run state.
+    #[test]
+    fn the_engine_events_drive_the_marker_and_the_countdown() {
+        let mut app = XcomApp::headless(crate::settings::Settings::default());
+        arm(&mut app, &[("A", 400)]);
+        app.settings.echo_sent = true;
+        app.multi_active = true;
+
+        app.apply_engine_event(EngineEvent::MultiSent {
+            index: 0,
+            ordinal: 1,
+            round_len: 1,
+            bytes: b"A".to_vec(),
+        });
+        assert_eq!(app.multi_run_sent().map(|sent| sent.index), Some(0));
+        assert_eq!(app.log.row_count(), 1, "the send is echoed");
+
+        let start = Instant::now();
+        app.apply_engine_event(EngineEvent::MultiWaiting {
+            index: 0,
+            started_at: start,
+        });
+        let countdown = app
+            .multi_delay_countdown(start + Duration::from_millis(200))
+            .expect("a countdown");
+        assert_eq!(countdown.index, 0);
+        assert!((countdown.remaining - 0.5).abs() < 0.01, "{countdown:?}");
+        assert_eq!(countdown.remaining_ms, 200);
+    }
+
     #[test]
     fn closing_the_port_untickets_timed_send() {
         // 定时发送 is a run state, so it cannot outlive the port; the interval
@@ -3652,12 +3759,10 @@ mod layout_tests {
                     app.settings.send_area_height = panels::SEND_AREA_MIN;
                     // A file send adds a progress bar above the editor, which
                     // is one more piece of content the floor must hold.
-                    app.file_send = Some(FileSend {
+                    app.file_send = Some(FileSendView {
                         path: "firmware.bin".to_owned(),
-                        data: vec![0; 32],
-                        offset: 0,
-                        chunk: 8,
-                        last: std::time::Instant::now(),
+                        sent: 0,
+                        total: 32,
                     });
                     for _ in 0..2 {
                         let mut raw = input();
@@ -3782,12 +3887,10 @@ mod layout_tests {
     fn renders_an_in_progress_file_send() {
         let ctx = egui::Context::default();
         let mut app = seeded();
-        app.file_send = Some(FileSend {
+        app.file_send = Some(FileSendView {
             path: "/tmp/firmware.bin".to_owned(),
-            data: vec![0u8; 4096],
-            offset: 1024,
-            chunk: 512,
-            last: Instant::now(),
+            sent: 1024,
+            total: 4096,
         });
         let send = app.file_send.as_ref().expect("installed");
         assert_eq!(send.remaining(), 3072);
@@ -3805,10 +3908,11 @@ mod layout_tests {
         app.log_protocol(Level::Info, "→ 帧 #1".to_owned());
         app.log_protocol(Level::Success, "✓ 收到应答 #1".to_owned());
         app.protocol_progress = Some((64, 256));
-        app.protocol.start_auto(vec![0, 0, 0, 0x0A], Instant::now());
-        assert!(app.protocol.is_running());
+        app.protocol_running = true;
+        app.protocol_task = Some(TaskKind::Auto);
         render(&mut app, &ctx, "protocol running");
-        app.protocol.stop("测试结束");
+        app.protocol_running = false;
+        app.protocol_task = None;
         render(&mut app, &ctx, "protocol stopped");
     }
 
@@ -3884,40 +3988,60 @@ mod layout_tests {
         }
     }
 
+    /// The engine reports "nothing to send"; the view turns that into the
+    /// warning and clears the loop switch.
     #[test]
-    fn sending_checked_entries_with_nothing_checked_warns_and_does_not_start() {
+    fn a_run_with_nothing_checked_is_reported() {
         let mut app = XcomApp::headless(crate::settings::Settings::default());
         app.messages.clear();
-        app.start_multi_run(false, Instant::now());
+        app.settings.multi.loop_enabled = true;
+
+        app.apply_engine_event(EngineEvent::MultiFinished {
+            cycles: 0,
+            sent: 0,
+            reason: Finish::NoEntries,
+        });
+
         assert!(!app.multi_run_active(), "nothing to send");
+        assert!(
+            !app.settings.multi.loop_enabled,
+            "the loop switch is cleared"
+        );
         assert_eq!(app.messages.len(), 1);
         assert_eq!(app.messages[0].level, Level::Warning);
     }
 
     #[test]
-    fn a_sequence_stops_when_the_port_is_not_open() {
-        let ctx = egui::Context::default();
+    fn starting_a_run_without_a_port_is_refused() {
         let mut app = XcomApp::headless(crate::settings::Settings::default());
-        arm(&mut app, &[("A", 0), ("B", 0)]);
-        app.start_multi_run(false, Instant::now());
-        assert!(app.multi_run_active());
-        app.pump_multi(&ctx, Instant::now());
-        assert!(!app.multi_run_active(), "closed port stops the sequence");
+        arm(&mut app, &[("A", 0)]);
+        app.messages.clear();
+
+        app.start_multi_run(false);
+
+        assert!(!app.multi_run_active(), "no port, no run");
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].level, Level::Error);
     }
 
-    /// A closed port is also what the user sees after choosing 关闭串口: the
-    /// run stops, and with it the loop switch and the panel's marker.  All
-    /// three are one state, so none of them can be left claiming otherwise.
     #[test]
     fn a_closed_port_clears_the_loop_switch_and_the_marker() {
-        let ctx = egui::Context::default();
         let mut app = XcomApp::headless(crate::settings::Settings::default());
         arm(&mut app, &[("A", 0), ("B", 0)]);
         app.settings.multi.loop_enabled = true;
-        app.start_multi_run(true, Instant::now());
-        assert!(app.multi_run_active());
+        app.multi_active = true;
+        app.multi_sent = Some(SentEntry {
+            index: 0,
+            ordinal: 1,
+            round_len: 2,
+        });
+        app.messages.clear();
 
-        app.pump_multi(&ctx, Instant::now());
+        app.apply_engine_event(EngineEvent::MultiFinished {
+            cycles: 1,
+            sent: 2,
+            reason: Finish::LinkClosed,
+        });
 
         assert!(!app.multi_run_active(), "the run stopped");
         assert!(
@@ -3936,20 +4060,10 @@ mod layout_tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn the_multi_send_panel_marks_the_entry_the_run_is_on() {
-        let Some(pty) = TestPty::open() else {
-            eprintln!("skipping: openpty unavailable");
-            return;
-        };
         let ctx = egui::Context::default();
         let mut app = XcomApp::headless(crate::settings::Settings::default());
         app.settings.show_tool_panel = true;
-        app.settings.serial.port = pty.slave_path.clone();
-        if let Err(e) = app.link.open(&app.settings.serial) {
-            eprintln!("skipping: cannot open serial port: {e}");
-            return;
-        }
         arm(&mut app, &[("A", 0), ("B", 0), ("C", 0)]);
         full_frame(&ctx, &mut app, input());
         assert_eq!(
@@ -3958,9 +4072,13 @@ mod layout_tests {
             "nothing is marked before a run starts"
         );
 
-        let start = Instant::now();
-        app.start_multi_run(false, start);
-        app.pump_multi(&ctx, start);
+        // What the engine reports after it sends the first entry.
+        app.multi_active = true;
+        app.multi_sent = Some(SentEntry {
+            index: 0,
+            ordinal: 1,
+            round_len: 3,
+        });
         full_frame(&ctx, &mut app, input());
         let first_row = panels::probe::multi_active_row_rect();
         let first_text = panels::probe::multi_status_text();
@@ -3970,7 +4088,11 @@ mod layout_tests {
             "the status line must name the entry and its place in the round, got {first_text:?}"
         );
 
-        app.pump_multi(&ctx, start);
+        app.multi_sent = Some(SentEntry {
+            index: 1,
+            ordinal: 2,
+            round_len: 3,
+        });
         full_frame(&ctx, &mut app, input());
         let second_row = panels::probe::multi_active_row_rect();
         let second_text = panels::probe::multi_status_text();
@@ -3983,9 +4105,9 @@ mod layout_tests {
             "the marker must follow the row: {first_row:?} then {second_row:?}"
         );
 
-        // The last entry ends the run, and the marker goes with it.
-        app.pump_multi(&ctx, start);
-        assert!(!app.multi_run_active());
+        // The run ends, and the marker goes with it.
+        app.multi_active = false;
+        app.multi_sent = None;
         full_frame(&ctx, &mut app, input());
         assert_eq!(
             panels::probe::multi_active_row_rect(),
@@ -4008,91 +4130,31 @@ mod layout_tests {
         app.side_tab = SideTab::Multi;
         arm(&mut app, &[("A", 1000), ("B", 0)]);
         let start = Instant::now();
-        app.start_multi_run(true, start);
-        app.multi_run.as_mut().expect("run").wait = Some(DelayWait {
+        app.multi_active = true;
+        app.multi_wait = Some(DelayWait {
             index: 0,
             started_at: start,
         });
 
-        full_frame(&ctx, &mut app, input());
+        let shapes = full_frame_shapes(&ctx, &mut app, input());
         let bar = panels::probe::multi_delay_bar_rect();
         assert_ne!(bar, egui::Rect::NOTHING, "no countdown bar was laid out");
         assert!(
             bar.width() > 0.0 && bar.height() > 0.0,
             "the countdown bar has no area: {bar:?}"
         );
-    }
 
-    #[test]
-    #[cfg(unix)]
-    fn the_sequence_waits_each_entry_delay_before_the_next() {
-        let Some(mut pty) = TestPty::open() else {
-            eprintln!("skipping: openpty unavailable");
-            return;
-        };
-        let ctx = egui::Context::default();
-        let mut app = XcomApp::headless(crate::settings::Settings::default());
-        app.settings.serial.port = pty.slave_path.clone();
-        if let Err(e) = app.link.open(&app.settings.serial) {
-            eprintln!("skipping: cannot open serial port: {e}");
-            return;
-        }
-        arm(&mut app, &[("A", 60), ("B", 0)]);
-
-        let start = Instant::now();
-        app.start_multi_run(false, start);
-
-        app.pump_multi(&ctx, start);
-        // Well inside A's delay, so B must not have gone out yet.
-        app.pump_multi(&ctx, start + Duration::from_millis(30));
-        let early = pty.read_available(Duration::from_millis(80));
-        assert_eq!(String::from_utf8_lossy(&early), "A");
-
-        app.pump_multi(&ctx, start + Duration::from_millis(70));
-        let rest = pty.read_available(Duration::from_millis(120));
-        assert_eq!(String::from_utf8_lossy(&rest), "B");
-        assert!(!app.multi_run_active(), "the sequence finished");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn looping_waits_the_last_entry_delay_and_stops_at_the_configured_count() {
-        let Some(mut pty) = TestPty::open() else {
-            eprintln!("skipping: openpty unavailable");
-            return;
-        };
-        let ctx = egui::Context::default();
-        let mut app = XcomApp::headless(crate::settings::Settings::default());
-        app.settings.serial.port = pty.slave_path.clone();
-        if let Err(e) = app.link.open(&app.settings.serial) {
-            eprintln!("skipping: cannot open serial port: {e}");
-            return;
-        }
-        // The delay lives on the entry, including across the round boundary:
-        // there is no separate round gap any more.
-        arm(&mut app, &[("A", 50)]);
-        app.settings.multi.loop_count = Some(2);
-        app.settings.multi.loop_enabled = true;
-
-        let start = Instant::now();
-        app.start_multi_run(true, start);
-
-        // Round 1.
-        app.pump_multi(&ctx, start);
-        // Inside the entry's delay: nothing more yet.
-        app.pump_multi(&ctx, start + Duration::from_millis(20));
-        let first = pty.read_available(Duration::from_millis(80));
-        assert_eq!(String::from_utf8_lossy(&first), "A", "delay not respected");
-        assert!(app.multi_run_active(), "still looping");
-
-        // Round 2, then the limit stops it.
-        app.pump_multi(&ctx, start + Duration::from_millis(60));
-        let second = pty.read_available(Duration::from_millis(120));
-        assert_eq!(String::from_utf8_lossy(&second), "A");
-        assert!(!app.multi_run_active(), "stopped after two rounds");
+        // 倒计时 is painted red, and not in the accent the row marker owns.
+        let countdown = crate::theme::countdown_color(&ctx, app.settings.theme);
+        let accent = crate::theme::active_entry_colors(&ctx, app.settings.theme).bar;
+        assert_ne!(countdown, accent, "the countdown must not reuse the accent");
         assert!(
-            !app.settings.multi.loop_enabled,
-            "the loop switch is cleared"
+            paints_rect(&shapes, bar, countdown),
+            "the countdown bar is not painted {countdown:?}"
+        );
+        assert!(
+            !paints_rect(&shapes, bar, accent),
+            "the countdown bar is still painted in the accent colour"
         );
     }
 
@@ -4103,13 +4165,13 @@ mod layout_tests {
         let mut app = XcomApp::headless(crate::settings::Settings::default());
         arm(&mut app, &[("A", 200)]);
         let start = Instant::now();
-        app.start_multi_run(true, start);
         assert!(
             app.multi_delay_countdown(start).is_none(),
             "nothing is being waited out before the first send"
         );
 
-        app.multi_run.as_mut().expect("run").wait = Some(DelayWait {
+        app.multi_active = true;
+        app.multi_wait = Some(DelayWait {
             index: 0,
             started_at: start,
         });
@@ -4132,157 +4194,6 @@ mod layout_tests {
             .expect("a countdown");
         assert_eq!(done.remaining_ms, 0);
         assert_eq!(done.remaining, 0.0);
-    }
-
-    /// Editing 延迟 while a run waits retimes the wait already in progress;
-    /// without that, the change would only be seen one cycle later.
-    #[test]
-    #[cfg(unix)]
-    fn editing_the_delay_retimes_a_wait_already_running() {
-        let Some(mut pty) = TestPty::open() else {
-            eprintln!("skipping: openpty unavailable");
-            return;
-        };
-        let ctx = egui::Context::default();
-        let mut app = XcomApp::headless(crate::settings::Settings::default());
-        app.settings.serial.port = pty.slave_path.clone();
-        if let Err(e) = app.link.open(&app.settings.serial) {
-            eprintln!("skipping: cannot open serial port: {e}");
-            return;
-        }
-        arm(&mut app, &[("A", 500), ("B", 0)]);
-        let start = Instant::now();
-        app.start_multi_run(false, start);
-        app.pump_multi(&ctx, start);
-        assert_eq!(
-            String::from_utf8_lossy(&pty.read_available(Duration::from_millis(80))),
-            "A"
-        );
-
-        app.settings.multi.entries[0].delay_ms = 30;
-        app.pump_multi(&ctx, start + Duration::from_millis(40));
-        assert_eq!(
-            String::from_utf8_lossy(&pty.read_available(Duration::from_millis(120))),
-            "B",
-            "the edited delay must retime the wait already in progress"
-        );
-        assert!(!app.multi_run_active());
-    }
-
-    /// Unchecking a row while a run is under way skips it from that turn on,
-    /// rather than waiting for the next round.
-    #[test]
-    #[cfg(unix)]
-    fn unchecking_an_entry_stops_it_in_the_round_already_running() {
-        let Some(mut pty) = TestPty::open() else {
-            eprintln!("skipping: openpty unavailable");
-            return;
-        };
-        let ctx = egui::Context::default();
-        let mut app = XcomApp::headless(crate::settings::Settings::default());
-        app.settings.serial.port = pty.slave_path.clone();
-        if let Err(e) = app.link.open(&app.settings.serial) {
-            eprintln!("skipping: cannot open serial port: {e}");
-            return;
-        }
-        arm(&mut app, &[("A", 0), ("B", 0)]);
-        app.settings.multi.loop_count = Some(1);
-        app.settings.multi.loop_enabled = true;
-        let start = Instant::now();
-        app.start_multi_run(true, start);
-        app.pump_multi(&ctx, start);
-
-        app.settings.multi.entries[1].enabled = false;
-        app.pump_multi(&ctx, start);
-        assert_eq!(
-            String::from_utf8_lossy(&pty.read_available(Duration::from_millis(120))),
-            "A",
-            "B was unchecked before its turn and must not be sent"
-        );
-        assert!(!app.multi_run_active());
-    }
-
-    /// A row checked during a round joins the next round: the queue is rebuilt
-    /// from the checked set each time a round starts.
-    #[test]
-    #[cfg(unix)]
-    fn checking_an_entry_mid_round_adds_it_to_the_next_round() {
-        let Some(mut pty) = TestPty::open() else {
-            eprintln!("skipping: openpty unavailable");
-            return;
-        };
-        let ctx = egui::Context::default();
-        let mut app = XcomApp::headless(crate::settings::Settings::default());
-        app.settings.serial.port = pty.slave_path.clone();
-        if let Err(e) = app.link.open(&app.settings.serial) {
-            eprintln!("skipping: cannot open serial port: {e}");
-            return;
-        }
-        arm(&mut app, &[("A", 0), ("B", 0), ("C", 0)]);
-        app.settings.multi.entries[1].enabled = false;
-        app.settings.multi.loop_count = Some(2);
-        app.settings.multi.loop_enabled = true;
-        let start = Instant::now();
-        app.start_multi_run(true, start);
-
-        app.pump_multi(&ctx, start); // A, queue is [0, 2]
-        app.settings.multi.entries[1].enabled = true;
-        app.pump_multi(&ctx, start); // C ends round 1; queue becomes [0, 1, 2]
-        app.pump_multi(&ctx, start); // A
-        app.pump_multi(&ctx, start); // B
-        app.pump_multi(&ctx, start); // C ends round 2, the limit stops it
-
-        assert_eq!(
-            String::from_utf8_lossy(&pty.read_available(Duration::from_millis(160))),
-            "ACABC",
-            "B joined the round after it was checked"
-        );
-        assert!(!app.multi_run_active());
-    }
-
-    /// `logic_tick` (the path eframe uses while the window is minimized) and
-    /// `draw` share one tick per pass, so a visible frame must not advance the
-    /// sequence twice.
-    #[test]
-    #[cfg(unix)]
-    fn one_eframe_pass_advances_the_sequence_once() {
-        let Some(mut pty) = TestPty::open() else {
-            eprintln!("skipping: openpty unavailable");
-            return;
-        };
-        let ctx = egui::Context::default();
-        // One pass, i.e. one `logic` + `ui` pair.  A discard (and therefore a
-        // second pair) is a second pass and is allowed to advance again.
-        ctx.options_mut(|options| options.max_passes = 1.try_into().expect("one pass"));
-        crate::fonts::install_default_families(&ctx);
-        let mut app = XcomApp::headless(crate::settings::Settings::default());
-        app.settings.serial.port = pty.slave_path.clone();
-        if let Err(e) = app.link.open(&app.settings.serial) {
-            eprintln!("skipping: cannot open serial port: {e}");
-            return;
-        }
-        arm(&mut app, &[("A", 0), ("B", 0)]);
-        let start = Instant::now();
-        app.start_multi_run(false, start);
-
-        app.logic_tick(&ctx);
-        let mut output = ctx.run_ui(input(), |ui| app.draw(ui));
-        output.textures_delta.clear();
-        assert_eq!(
-            String::from_utf8_lossy(&pty.read_available(Duration::from_millis(80))),
-            "A",
-            "the draw pass must not tick a second time"
-        );
-        assert!(app.multi_run_active(), "B is still to go");
-
-        app.logic_tick(&ctx);
-        let mut output = ctx.run_ui(input(), |ui| app.draw(ui));
-        output.textures_delta.clear();
-        assert_eq!(
-            String::from_utf8_lossy(&pty.read_available(Duration::from_millis(80))),
-            "B"
-        );
-        assert!(!app.multi_run_active());
     }
 
     #[test]
@@ -4361,7 +4272,7 @@ mod layout_tests {
         }
     }
 
-    /// A loop under way, in the state `pump_multi` would have left it.
+    /// A loop under way, in the state the engine reports while it runs.
     ///
     /// Built by hand rather than driven through a port: these are layout tests,
     /// and it is the run in flight that the panel has to lay out around.
@@ -4370,17 +4281,11 @@ mod layout_tests {
         app.settings.multi.loop_enabled = true;
         app.settings.multi.loop_count = Some(10);
         app.multi_cycles = 3;
-        app.multi_run = Some(MultiRun {
-            queue: vec![0, 1, 2],
-            position: 1,
-            last_sent: Some(SentEntry {
-                index: 1,
-                ordinal: 2,
-                round_len: 3,
-            }),
-            next_at: Instant::now(),
-            wait: None,
-            looping: true,
+        app.multi_active = true;
+        app.multi_sent = Some(SentEntry {
+            index: 1,
+            ordinal: 2,
+            round_len: 3,
         });
     }
 
@@ -4401,6 +4306,60 @@ mod layout_tests {
     ///
     /// The list itself may scroll vertically when it has more rows than fit;
     /// that is the point of the scrollable on-demand list.
+    /// The row's geometry must come from the columns alone, never from the
+    /// values typed into them — at any interface font and window size.
+    ///
+    /// A 3 600 000 ms 延迟 used to widen the 延迟 cell by 23 points and push
+    /// 删除 past the right edge, where it could not be clicked.
+    #[test]
+    fn a_long_delay_does_not_widen_the_row() {
+        let ctx = egui::Context::default();
+        let mut app = seeded();
+        app.settings.show_tool_panel = true;
+        app.side_tab = SideTab::Multi;
+        populate_multi(&mut app, 3);
+
+        for ui_size in [13.0_f32, 16.0, 24.0] {
+            for window in [(1200.0_f32, 800.0_f32), (880.0, 600.0)] {
+                app.settings.fonts.ui_size = ui_size;
+                for entry in &mut app.settings.multi.entries {
+                    entry.delay_ms = 0;
+                }
+                frame_at(&ctx, &mut app, window);
+                let (_, short_content, _) = panels::probe::multi_table();
+
+                for entry in &mut app.settings.multi.entries {
+                    entry.delay_ms = 3_600_000;
+                }
+                frame_at(&ctx, &mut app, window);
+                let (long_view, long_content, _) = panels::probe::multi_table();
+
+                assert_eq!(
+                    short_content.x, long_content.x,
+                    "{ui_size} at {window:?}: a longer 延迟 widened the row \
+                     ({short_content:?} -> {long_content:?})"
+                );
+
+                // 删除 is the last column: it sits at the end of the row, never
+                // past it — a narrow panel shows a scroll bar, not a lost button.
+                let right = long_view.left() + long_content.x;
+                let deletes = panels::probe::multi_delete_rects();
+                assert_eq!(
+                    deletes.len(),
+                    3,
+                    "{ui_size} at {window:?}: every row needs its 删除"
+                );
+                for (index, rect) in deletes {
+                    assert!(
+                        rect.right() <= right + 0.5,
+                        "{ui_size} at {window:?}: 删除 {index} is outside the row: \
+                         {rect:?} > {right}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_multi_send_table_fits_its_width() {
         let _guard = crate::i18n::test_lock();

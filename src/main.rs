@@ -8,6 +8,7 @@
 
 mod app;
 mod encoding;
+mod engine;
 mod fonts;
 mod hex;
 mod highlight;
@@ -40,6 +41,17 @@ fn main() -> eframe::Result<()> {
     let transparent = ui::window::PAINTS_OWN_BACKGROUND;
     let startup_fonts = settings.fonts.clone();
 
+    // Mesa implements vsync on Wayland by waiting for the compositor's frame
+    // callback at the end of `eglSwapBuffers`.  A minimized window receives no
+    // frame callbacks, so that wait never returns and the whole event loop -
+    // and with it the window - is frozen until the window comes back.  The
+    // send engine keeps its timers on its own thread either way; this is about
+    // the window staying responsive and draining what the engine reports.
+    // Without vsync the swap no longer waits for the compositor; a composited
+    // Wayland session cannot tear, and repaints still follow the frame times
+    // the app asks for.
+    let vsync = !wayland_session();
+
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 780.0])
@@ -49,8 +61,13 @@ fn main() -> eframe::Result<()> {
             // desktop entry (and therefore its icon).
             .with_app_id("xcom")
             .with_title(i18n::window_title()),
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync,
+            ..Default::default()
+        },
         ..Default::default()
     };
+    log::info!("垂直同步: {vsync}");
 
     eframe::run_native(
         &i18n::window_title(),
@@ -69,4 +86,14 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Whether this process will talk to a Wayland compositor rather than X11.
+///
+/// winit prefers Wayland whenever the session provides it, and
+/// `WINIT_UNIX_BACKEND` is the only way to force X11, so the vsync choice has
+/// to mirror that decision rather than just check for a Wayland session.
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+        && std::env::var("WINIT_UNIX_BACKEND").map_or(true, |backend| backend != "x11")
 }

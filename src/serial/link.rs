@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, unbounded};
 use serialport::{ClearBuffer, SerialPort};
 
 use super::config::{OpenPlan, SerialConfig};
@@ -231,6 +231,15 @@ impl SerialLink {
         }
     }
 
+    /// A handle onto the writer queue, for the send engine.
+    ///
+    /// Cloning the sender is what lets timed transmissions run without the UI
+    /// thread; the bytes still go through the same bounded queue and the same
+    /// writer thread, so ordering against manual sends is preserved.
+    pub fn writer(&self) -> Option<Sender<Vec<u8>>> {
+        self.write_tx.clone()
+    }
+
     /// Non-blocking read of pending link events.
     pub fn poll(&self) -> Vec<SerialEvent> {
         let mut out = Vec::new();
@@ -374,29 +383,42 @@ fn spawn_writer(
     thread::Builder::new()
         .name("serial-writer".to_owned())
         .spawn(move || {
-            // `recv` returns Err once every sender is dropped, which is how we
-            // learn that the link was closed.
-            while let Ok(chunk) = queue.recv() {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let len = chunk.len();
-                match port.write_all(&chunk) {
-                    Ok(()) => {
-                        let _ = port.flush();
-                        if events.send(SerialEvent::Written(len)).is_err() {
+            // The queue alone cannot tell this thread that the link closed:
+            // the send engine holds a clone of the sender (that is how timed
+            // sends work without the UI thread), so `recv` never disconnects.
+            // Poll the stop flag instead, at a granularity that keeps `close`
+            // from stalling the caller.
+            loop {
+                match queue.recv_timeout(Duration::from_millis(50)) {
+                    Ok(chunk) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let len = chunk.len();
+                        match port.write_all(&chunk) {
+                            Ok(()) => {
+                                let _ = port.flush();
+                                if events.send(SerialEvent::Written(len)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = events.send(SerialEvent::WriteFailed(crate::i18n::tr1(
+                                    "发送失败: {}",
+                                    &err,
+                                )));
+                                if is_fatal(&err) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if stop.load(Ordering::Relaxed) {
                             break;
                         }
                     }
-                    Err(err) => {
-                        let _ = events.send(SerialEvent::WriteFailed(crate::i18n::tr1(
-                            "发送失败: {}",
-                            &err,
-                        )));
-                        if is_fatal(&err) {
-                            break;
-                        }
-                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         })

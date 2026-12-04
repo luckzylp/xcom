@@ -2943,8 +2943,10 @@ fn send_area(app: &mut XcomApp, ui: &mut Ui) {
             ui.add_enabled(can_timed, egui::Checkbox::new(&mut timed, tr("定时发送")));
         probe::push_send_toolbar_rect("timed", timed_control.rect);
         if timed_control.changed() {
-            // A run state: no need to persist it.
+            // A run state: no need to persist it, but the engine has to learn
+            // that 定时发送 started or stopped.
             app.settings.send.timed = timed;
+            app.touch_engine_inputs();
         }
 
         // Decide from the room actually left after the options were laid out,
@@ -2995,6 +2997,10 @@ fn send_area(app: &mut XcomApp, ui: &mut Ui) {
                 tr("输入要发送的内容")
             }),
     );
+    if editor.changed() {
+        // The timed-send payload is rebuilt from this buffer.
+        app.touch_engine_inputs();
+    }
     probe::set_editor_rect(editor.rect);
 }
 
@@ -3086,12 +3092,12 @@ fn status_row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R 
 }
 
 /// How wide the seven columns that do not grow would like to be, and how
-/// narrow the widget inside each may get.
+/// narrow the widget inside each may get, at the default interface font.
 ///
-/// The floors are not taste: egui refuses to lay a text field out narrower than
-/// 24 points, and a delay field with its unit needs room of its own.  A column
-/// also has to hold its header, which is text and is measured — see
-/// [`multi_column_widths`].
+/// Only the checkbox columns are really constant: the rest hold text set in the
+/// interface font, so the panel measures them instead — see
+/// [`multi_fixed_columns`].  This table is the baseline those measurements fall
+/// back to, and what the layout tests pin.
 const MULTI_FIXED_COLUMNS: [(f32, f32); 7] = [
     (30.0, 16.0), // 启用
     (24.0, 18.0), // #
@@ -3101,6 +3107,55 @@ const MULTI_FIXED_COLUMNS: [(f32, f32); 7] = [
     (52.0, 38.0), // 发送
     (24.0, 20.0), // 删除
 ];
+
+/// The largest 延迟 the field accepts, in milliseconds.
+const MULTI_DELAY_MAX_MS: u64 = 3_600_000;
+
+/// That bound, as the field displays it.
+///
+/// The column is measured from this rather than from what is typed in it: a
+/// field that fits only while its value is short widens the row (and pushes
+/// 删除 out of the panel) the moment someone enters an hour in milliseconds.
+const MULTI_DELAY_SAMPLE: &str = "3600000";
+
+/// The fixed column widths at the interface font in use.
+///
+/// The text-bearing columns — `#`, 延迟, 发送, 删除 — are measured from their
+/// widest content, so a larger interface font, a longer label in another
+/// language, or a big 延迟 never squeezes them or changes the row's width.  A
+/// measured column's floor is its ideal: text cannot be squeezed, and the
+/// shrink path is left to the checkboxes.
+fn multi_fixed_columns(ui: &Ui, ui_size: f32) -> [(f32, f32); 7] {
+    let spacing = ui.spacing();
+    let font = egui::FontId::proportional(ui_size);
+    let measure = |sample: &str| {
+        ui.ctx().fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(sample.to_owned(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    // What a widget needs: its text, the padding egui puts around it, and a
+    // point of slack for the rounded edges.
+    let padded = |sample: &str| measure(sample) + 2.0 * spacing.button_padding.x + 2.0;
+    let check = (spacing.icon_width + 2.0 * spacing.item_spacing.x).max(16.0);
+
+    let index = padded("000").max(MULTI_FIXED_COLUMNS[1].0);
+    let delay = padded(MULTI_DELAY_SAMPLE).max(MULTI_FIXED_COLUMNS[4].0);
+    let send = padded(tr("发送")).max(MULTI_FIXED_COLUMNS[5].0);
+    let remove = padded("×").max(MULTI_FIXED_COLUMNS[6].0);
+
+    [
+        (check.max(MULTI_FIXED_COLUMNS[0].0), 16.0), // 启用
+        (index, index),                              // #
+        (check.max(MULTI_FIXED_COLUMNS[2].0), 16.0), // HEX
+        (check.max(MULTI_FIXED_COLUMNS[3].0), 16.0), // 新行
+        (delay, delay),                              // 延迟
+        (send, send),                                // 发送
+        (remove, remove),                            // 删除
+    ]
+}
 
 /// The narrowest a text column may get, header text aside.
 const MULTI_TEXT_MIN: f32 = 32.0;
@@ -3125,7 +3180,17 @@ const MULTI_COLUMN_END_GUTTER: f32 = 1.0;
 const MULTI_FIXED_AT: [usize; 7] = [0, 1, 4, 5, 6, 7, 8];
 
 /// The header text above each column, in row order.
-const MULTI_HEADERS: [&str; 9] = ["启用", "#", "内容", "备注", "HEX", "新行", "延迟", "", ""];
+const MULTI_HEADERS: [&str; 9] = [
+    "启用",
+    "#",
+    "内容",
+    "备注",
+    "HEX",
+    "新行",
+    "延迟(ms)",
+    "",
+    "",
+];
 
 /// What each header measures at the interface font in use, in row order.
 ///
@@ -3155,13 +3220,13 @@ fn multi_header_widths_in(ctx: &egui::Context, ui_size: f32, language: Lang) -> 
 }
 
 /// The narrowest each column may be: the widget inside it and the header above.
-fn multi_column_floors(headers: [f32; 9]) -> [f32; 9] {
+fn multi_column_floors(headers: [f32; 9], fixed: [(f32, f32); 7]) -> [f32; 9] {
     // A header sits flush in its cell, so it needs a point of its own on top of
     // its text: the cell is as wide as the label and would otherwise round over.
     let header_room = |index: usize| headers[index].ceil() + 1.0;
     let mut floor = [0.0_f32; 9];
     for (slot, index) in MULTI_FIXED_AT.into_iter().enumerate() {
-        floor[index] = MULTI_FIXED_COLUMNS[slot].1.max(header_room(index));
+        floor[index] = fixed[slot].1.max(header_room(index));
     }
     for index in [2, 3] {
         floor[index] = MULTI_TEXT_MIN.max(header_room(index));
@@ -3170,10 +3235,10 @@ fn multi_column_floors(headers: [f32; 9]) -> [f32; 9] {
 }
 
 /// The narrowest the multi-send table's row can be made.
-fn multi_row_floor(headers: [f32; 9]) -> f32 {
-    let floor = multi_column_floors(headers);
-    let fixed: f32 = MULTI_FIXED_AT.iter().map(|index| floor[*index]).sum();
-    fixed + floor[2].max(floor[3]) * 2.0 + MULTI_COLUMN_GAP * 8.0 + MULTI_COLUMN_END_GUTTER
+fn multi_row_floor(headers: [f32; 9], fixed: [(f32, f32); 7]) -> f32 {
+    let floor = multi_column_floors(headers, fixed);
+    let fixed_width: f32 = MULTI_FIXED_AT.iter().map(|index| floor[*index]).sum();
+    fixed_width + floor[2].max(floor[3]) * 2.0 + MULTI_COLUMN_GAP * 8.0 + MULTI_COLUMN_END_GUTTER
 }
 
 /// The narrowest the tool panel can be and still show the whole multi-send
@@ -3201,7 +3266,7 @@ pub(crate) fn multi_table_min_width(ui: &Ui, ui_size: f32) -> f32 {
         .fold([0.0_f32; 9], |widest, widths| {
             std::array::from_fn(|index| widest[index].max(widths[index]))
         });
-    multi_row_floor(headers) + insets
+    multi_row_floor(headers, multi_fixed_columns(ui, ui_size)) + insets
 }
 
 /// Widths for the multi-send table's columns, in the order a row lays them out:
@@ -3222,12 +3287,17 @@ pub(crate) fn multi_table_min_width(ui: &Ui, ui_size: f32) -> f32 {
 /// The flag is `true` when even the floors are too wide, so the panel is
 /// narrower than the table can ever be and a horizontal scroll bar is the
 /// honest answer.
-fn multi_column_widths(viewport: f32, gap: f32, headers: [f32; 9]) -> ([f32; 9], bool) {
+fn multi_column_widths(
+    viewport: f32,
+    gap: f32,
+    headers: [f32; 9],
+    fixed: [(f32, f32); 7],
+) -> ([f32; 9], bool) {
     let gaps = gap * 8.0;
-    let floor = multi_column_floors(headers);
+    let floor = multi_column_floors(headers, fixed);
     let mut ideal = floor;
     for (slot, index) in MULTI_FIXED_AT.into_iter().enumerate() {
-        ideal[index] = MULTI_FIXED_COLUMNS[slot].0.max(floor[index]);
+        ideal[index] = fixed[slot].0.max(floor[index]);
     }
 
     let fixed_ideal: f32 = MULTI_FIXED_AT.iter().map(|i| ideal[*i]).sum();
@@ -3305,6 +3375,29 @@ fn paint_delay_countdown(
         .rect_filled(filled, egui::CornerRadius::ZERO, colour);
 }
 
+/// Lay one table cell out at exactly `size`, whatever the widget wants.
+///
+/// `add_sized` only caps the *maximum*: a widget whose content does not fit
+/// grows its cell instead, and the whole row with it — a 3 600 000 ms 延迟
+/// pushed 删除 out of the panel, and a large interface font did the same with
+/// the 发送 button.  Reserving the cell first and drawing the widget clipped
+/// inside it makes the row's geometry depend on the columns alone.
+fn table_cell(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    add: impl FnOnce(&mut Ui) -> egui::Response,
+) -> egui::Response {
+    let main_dir = ui.layout().main_dir();
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::centered_and_justified(main_dir)),
+    );
+    cell.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add(&mut cell)
+}
+
 fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
     probe::begin_multi_panel();
     let running = app.multi_run_active();
@@ -3362,7 +3455,7 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
             .on_hover_text(tr("按顺序发送整个列表里所有已勾选且非空的条目"))
             .clicked()
         {
-            app.start_multi_run(false, std::time::Instant::now());
+            app.start_multi_run(false);
         }
 
         let mut loop_enabled = app.settings.multi.loop_enabled;
@@ -3376,7 +3469,7 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
         {
             app.settings.multi.loop_enabled = loop_enabled;
             if loop_enabled {
-                app.start_multi_run(true, std::time::Instant::now());
+                app.start_multi_run(true);
             } else {
                 app.stop_multi_run(Level::Info, tr("已停止循环发送"));
             }
@@ -3473,6 +3566,7 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
     // has at least one half enabled.  The tooltip should tell the truth.
     let multi_newline = app.settings.multi.newline_cr || app.settings.multi.newline_lf;
     let active_colours = theme::active_entry_colors(ui.ctx(), app.settings.theme);
+    let countdown_colour = theme::countdown_color(ui.ctx(), app.settings.theme);
     let mut send_request: Option<usize> = None;
     let mut dirty = false;
 
@@ -3495,9 +3589,10 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
     // which takes the send buttons out of reach and eats into the bottom of the
     // table, hiding the very entry the bar was scrolled to show.
     let header_widths = multi_header_widths(ui.ctx(), app.settings.fonts.ui_size);
+    let fixed = multi_fixed_columns(ui, app.settings.fonts.ui_size);
     let table_width = (ui.available_width() - MULTI_COLUMN_END_GUTTER).max(0.0);
     let (columns, columns_overflow) =
-        multi_column_widths(table_width, MULTI_COLUMN_GAP, header_widths);
+        multi_column_widths(table_width, MULTI_COLUMN_GAP, header_widths, fixed);
     let [
         enable_w,
         index_w,
@@ -3543,10 +3638,9 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
 
             ui.horizontal(|ui| {
                 for (width, header) in columns.into_iter().zip(MULTI_HEADERS) {
-                    let header = ui.add_sized(
-                        [width, row_height],
-                        egui::Label::new(RichText::new(tr(header)).strong()),
-                    );
+                    let header = table_cell(ui, egui::vec2(width, row_height), |ui| {
+                        ui.add(egui::Label::new(RichText::new(tr(header)).strong()))
+                    });
                     probe::push_multi_header_rect(header.rect);
                 }
             });
@@ -3594,61 +3688,58 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
                         );
                     }
                     let mut row_changed = false;
-                    row_changed |= ui
-                        .add_sized(
-                            [enable_w, row_height],
-                            egui::Checkbox::new(&mut entry.enabled, ""),
-                        )
-                        .changed();
+                    row_changed |= table_cell(ui, egui::vec2(enable_w, row_height), |ui| {
+                        ui.add(egui::Checkbox::new(&mut entry.enabled, ""))
+                    })
+                    .changed();
 
                     // The number is also the drag handle: dragging it moves
                     // the entry.  Structural edits are off while a run is in
                     // flight, so the queue's indices cannot shift under it.
                     let number = format!("{index}");
                     let handle = if running {
-                        ui.add_sized([index_w, row_height], egui::Label::new(number))
+                        table_cell(ui, egui::vec2(index_w, row_height), |ui| {
+                            ui.add(egui::Label::new(number))
+                        })
                     } else {
                         ui.dnd_drag_source(egui::Id::new(("xcom_multi_drag", index)), index, |ui| {
-                            ui.add_sized([index_w, row_height], egui::Label::new(number))
+                            table_cell(ui, egui::vec2(index_w, row_height), |ui| {
+                                ui.add(egui::Label::new(number))
+                            })
                         })
                         .response
                         .on_hover_text(tr("拖动调整顺序"))
                     };
                     probe::push_multi_handle_rect(index, handle.rect);
 
-                    row_changed |= ui
-                        .add_sized(
-                            [text_width, row_height],
-                            egui::TextEdit::singleline(&mut entry.text).hint_text(if entry.hex {
-                                "01 02 0A"
-                            } else {
-                                tr("指令")
-                            }),
-                        )
+                    row_changed |=
+                        table_cell(ui, egui::vec2(text_width, row_height), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut entry.text)
+                                    .hint_text(if entry.hex { "01 02 0A" } else { tr("指令") }),
+                            )
+                        })
                         .changed();
-                    row_changed |= ui
-                        .add_sized(
-                            [note_width, row_height],
-                            egui::TextEdit::singleline(&mut entry.note).hint_text(tr("备注")),
-                        )
-                        .changed();
-                    row_changed |= ui
-                        .add_sized([hex_w, row_height], egui::Checkbox::new(&mut entry.hex, ""))
-                        .changed();
-                    row_changed |= ui
-                        .add_sized(
-                            [newline_w, row_height],
-                            egui::Checkbox::new(&mut entry.newline, ""),
-                        )
-                        .changed();
+                    row_changed |= table_cell(ui, egui::vec2(note_width, row_height), |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut entry.note).hint_text(tr("备注")))
+                    })
+                    .changed();
+                    row_changed |= table_cell(ui, egui::vec2(hex_w, row_height), |ui| {
+                        ui.add(egui::Checkbox::new(&mut entry.hex, ""))
+                    })
+                    .changed();
+                    row_changed |= table_cell(ui, egui::vec2(newline_w, row_height), |ui| {
+                        ui.add(egui::Checkbox::new(&mut entry.newline, ""))
+                    })
+                    .changed();
                     let mut delay = entry.delay_ms;
-                    let delay_control = ui.add_sized(
-                        [delay_w, row_height],
-                        egui::DragValue::new(&mut delay)
-                            .speed(5.0)
-                            .range(0..=3_600_000)
-                            .suffix(" ms"),
-                    );
+                    let delay_control = table_cell(ui, egui::vec2(delay_w, row_height), |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut delay)
+                                .speed(5.0)
+                                .range(0..=MULTI_DELAY_MAX_MS),
+                        )
+                    });
                     if delay_control.changed() {
                         entry.delay_ms = delay;
                         dirty = true;
@@ -3656,12 +3747,7 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
                     if let Some(countdown) = countdown
                         && countdown.index == index
                     {
-                        paint_delay_countdown(
-                            ui,
-                            delay_control.rect,
-                            countdown,
-                            active_colours.bar,
-                        );
+                        paint_delay_countdown(ui, delay_control.rect, countdown, countdown_colour);
                         probe::set_multi_delay_bar_rect(delay_countdown_bar(delay_control.rect));
                         delay_control.on_hover_text(crate::i18n::tr1(
                             "延迟倒计时：剩余 {} ms",
@@ -3673,16 +3759,19 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
                     } else {
                         tr("发送此条目（不含新行）")
                     };
-                    let send = ui
-                        .add_sized([send_w, row_height], egui::Button::new(tr("发送")))
-                        .on_hover_text(send_hint);
+                    let send = table_cell(ui, egui::vec2(send_w, row_height), |ui| {
+                        ui.add(egui::Button::new(tr("发送")))
+                    })
+                    .on_hover_text(send_hint);
                     probe::push_multi_send_rect(index, send.rect);
                     if send.clicked() {
                         send_request = Some(index);
                     }
                     let delete = ui
                         .add_enabled_ui(!running, |ui| {
-                            ui.add_sized([delete_w, row_height], egui::Button::new("×"))
+                            table_cell(ui, egui::vec2(delete_w, row_height), |ui| {
+                                ui.add(egui::Button::new("×"))
+                            })
                         })
                         .inner
                         .on_hover_text(tr("删除条目"));
@@ -3857,8 +3946,8 @@ fn multi_panel(app: &mut XcomApp, ui: &mut Ui) {
 }
 
 fn protocol_panel(app: &mut XcomApp, ui: &mut Ui) {
-    let running = app.protocol.is_running();
-    let mut config = app.protocol.config().clone();
+    let running = app.protocol_running;
+    let mut config = app.settings.protocol.clone();
     probe::begin_protocol_panel();
 
     // The panel is narrow, and these are one control per row rather than a
@@ -3941,10 +4030,10 @@ fn protocol_panel(app: &mut XcomApp, ui: &mut Ui) {
         ui.colored_label(level_color(Level::Warning), warning);
     }
 
-    let previous = app.protocol.config().clone();
+    let previous = app.settings.protocol.clone();
     if config != previous {
         app.settings.protocol = config.clone();
-        app.protocol.set_config(config);
+        app.set_protocol_config(config);
         app.mark_settings_dirty();
     }
 
@@ -3986,10 +4075,10 @@ fn protocol_panel(app: &mut XcomApp, ui: &mut Ui) {
             .add_enabled(running, egui::Button::new(tr("停止")))
             .clicked()
         {
-            app.protocol.stop(tr("用户已停止传输"));
+            app.stop_protocol(tr("用户已停止传输"));
             app.protocol_progress = None;
         }
-        if let Some(kind) = app.protocol.task_kind() {
+        if let Some(kind) = app.protocol_task {
             ui.label(
                 RichText::new(crate::i18n::tr1("正在{}", tr(kind.label())))
                     .color(level_color(Level::Info)),
@@ -4070,18 +4159,15 @@ fn protocol_start(app: &mut XcomApp, kind: TaskKind) {
         return;
     }
     app.protocol_log.clear();
-    let now = std::time::Instant::now();
-    match kind {
-        TaskKind::Single => app.protocol.start_single(data, now),
-        TaskKind::Auto => app.protocol.start_auto(data, now),
-        TaskKind::File => {}
+    if kind != TaskKind::File {
+        app.start_protocol(kind, data);
     }
     app.info(crate::i18n::tr1("已启动{}", tr(kind.label())));
 }
 
 fn start_protocol_file(app: &mut XcomApp, data: Vec<u8>, path: &std::path::Path) {
     app.protocol_log.clear();
-    app.protocol.start_file(data, std::time::Instant::now());
+    app.start_protocol(TaskKind::File, data);
     app.info(crate::i18n::tr1("已启动文件传输: {}", path.display()));
 }
 
@@ -4213,7 +4299,12 @@ pub(crate) fn about_window(app: &mut XcomApp, ctx: &Context) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.label(RichText::new(tr("XCOM 串口调试助手")).strong().size(16.0));
-                    ui.label(crate::i18n::tr1("版本 {}", env!("CARGO_PKG_VERSION")));
+                    // The build says which UI it is: this branch is the egui
+                    // implementation, and its archives say so too.
+                    ui.label(crate::i18n::tr1(
+                        "版本 {}",
+                        concat!(env!("CARGO_PKG_VERSION"), " · egui"),
+                    ));
                     ui.separator();
                     ui.label(tr(
                         "使用 Rust + egui 开发的跨平台串口调试工具，可在 Windows / Linux / macOS 上运行。",
@@ -4508,13 +4599,23 @@ mod column_tests {
     };
 
     /// What the headers measure at the default interface font, in 中文.
-    const ZH_HEADERS: [f32; 9] = [26.8, 7.0, 26.8, 26.8, 24.1, 26.8, 26.8, 0.0, 0.0];
+    const ZH_HEADERS: [f32; 9] = [26.8, 7.0, 26.8, 26.8, 24.1, 26.8, 51.4, 0.0, 0.0];
     /// The same in English, which is a great deal wider.
-    const EN_HEADERS: [f32; 9] = [39.0, 7.0, 49.0, 30.0, 24.1, 47.0, 34.0, 0.0, 0.0];
+    const EN_HEADERS: [f32; 9] = [39.0, 7.0, 49.0, 30.0, 24.1, 47.0, 60.0, 0.0, 0.0];
 
     /// Everything a row lays out: the nine columns and the eight gaps.
     fn row_width(widths: [f32; 9]) -> f32 {
         widths.iter().sum::<f32>() + MULTI_COLUMN_GAP * 8.0
+    }
+
+    /// The 延迟 column is sized for the field's largest value, so the two must
+    /// not drift apart.
+    #[test]
+    fn the_delay_column_is_measured_for_the_largest_value() {
+        assert_eq!(
+            super::MULTI_DELAY_MAX_MS.to_string(),
+            super::MULTI_DELAY_SAMPLE
+        );
     }
 
     #[test]
@@ -4522,9 +4623,10 @@ mod column_tests {
         // The whole point: a row one point wider than the table grows the
         // horizontal scroll bar that hides the send buttons.
         for headers in [ZH_HEADERS, EN_HEADERS] {
-            let floor = multi_row_floor(headers).ceil();
+            let floor = multi_row_floor(headers, MULTI_FIXED_COLUMNS).ceil();
             for viewport in [floor, floor + 40.0, 560.0, 700.0, 1200.0] {
-                let (widths, overflows) = multi_column_widths(viewport, MULTI_COLUMN_GAP, headers);
+                let (widths, overflows) =
+                    multi_column_widths(viewport, MULTI_COLUMN_GAP, headers, MULTI_FIXED_COLUMNS);
                 assert!(!overflows, "{viewport}: the table should still fit");
                 let used = row_width(widths);
                 assert!(
@@ -4540,8 +4642,9 @@ mod column_tests {
     #[test]
     fn every_column_holds_its_header() {
         for headers in [ZH_HEADERS, EN_HEADERS] {
-            let floor = multi_row_floor(headers).ceil();
-            let (widths, _) = multi_column_widths(floor, MULTI_COLUMN_GAP, headers);
+            let floor = multi_row_floor(headers, MULTI_FIXED_COLUMNS).ceil();
+            let (widths, _) =
+                multi_column_widths(floor, MULTI_COLUMN_GAP, headers, MULTI_FIXED_COLUMNS);
             for index in 0..9 {
                 assert!(
                     widths[index] + 1.0 >= headers[index],
@@ -4558,8 +4661,10 @@ mod column_tests {
     #[test]
     fn the_headers_come_out_of_the_text_columns() {
         let viewport = 560.0;
-        let (zh, _) = multi_column_widths(viewport, MULTI_COLUMN_GAP, ZH_HEADERS);
-        let (en, _) = multi_column_widths(viewport, MULTI_COLUMN_GAP, EN_HEADERS);
+        let (zh, _) =
+            multi_column_widths(viewport, MULTI_COLUMN_GAP, ZH_HEADERS, MULTI_FIXED_COLUMNS);
+        let (en, _) =
+            multi_column_widths(viewport, MULTI_COLUMN_GAP, EN_HEADERS, MULTI_FIXED_COLUMNS);
         assert!(
             en[2] < zh[2],
             "the English 内容 column should be narrower: {en:?} vs {zh:?}"
@@ -4569,9 +4674,11 @@ mod column_tests {
 
     #[test]
     fn the_text_columns_grow_with_the_panel() {
-        let floor = multi_row_floor(ZH_HEADERS).ceil();
-        let (narrow, _) = multi_column_widths(floor, MULTI_COLUMN_GAP, ZH_HEADERS);
-        let (wide, _) = multi_column_widths(700.0, MULTI_COLUMN_GAP, ZH_HEADERS);
+        let floor = multi_row_floor(ZH_HEADERS, MULTI_FIXED_COLUMNS).ceil();
+        let (narrow, _) =
+            multi_column_widths(floor, MULTI_COLUMN_GAP, ZH_HEADERS, MULTI_FIXED_COLUMNS);
+        let (wide, _) =
+            multi_column_widths(700.0, MULTI_COLUMN_GAP, ZH_HEADERS, MULTI_FIXED_COLUMNS);
         assert!(wide[2] > narrow[2], "narrow {narrow:?} wide {wide:?}");
         assert!(wide[3] > narrow[3], "narrow {narrow:?} wide {wide:?}");
     }
@@ -4579,7 +4686,8 @@ mod column_tests {
     #[test]
     fn the_fixed_columns_stay_between_their_floors_and_their_widths() {
         for viewport in [260.0f32, 280.0, 300.0, 340.0, 500.0, 900.0] {
-            let (widths, _) = multi_column_widths(viewport, MULTI_COLUMN_GAP, ZH_HEADERS);
+            let (widths, _) =
+                multi_column_widths(viewport, MULTI_COLUMN_GAP, ZH_HEADERS, MULTI_FIXED_COLUMNS);
             for (slot, index) in MULTI_FIXED_AT.into_iter().enumerate() {
                 let (ideal, floor) = MULTI_FIXED_COLUMNS[slot];
                 let floor = floor.max(ZH_HEADERS[index].ceil() + 1.0);
@@ -4598,8 +4706,9 @@ mod column_tests {
     #[test]
     fn the_panel_floor_is_the_tables_floor() {
         for headers in [ZH_HEADERS, EN_HEADERS] {
-            let floor = multi_row_floor(headers);
-            let (widths, overflows) = multi_column_widths(floor, MULTI_COLUMN_GAP, headers);
+            let floor = multi_row_floor(headers, MULTI_FIXED_COLUMNS);
+            let (widths, overflows) =
+                multi_column_widths(floor, MULTI_COLUMN_GAP, headers, MULTI_FIXED_COLUMNS);
             assert!(
                 !overflows,
                 "a panel at the table's own floor must still fit it: {widths:?}"
@@ -4616,7 +4725,7 @@ mod column_tests {
     #[test]
     fn the_floor_holds_every_header() {
         for headers in [ZH_HEADERS, EN_HEADERS] {
-            let floors = multi_column_floors(headers);
+            let floors = multi_column_floors(headers, MULTI_FIXED_COLUMNS);
             for index in 0..9 {
                 assert!(
                     floors[index] >= headers[index].ceil(),
@@ -4633,7 +4742,8 @@ mod column_tests {
     /// each other.
     #[test]
     fn a_table_that_cannot_fit_asks_for_a_scroll_bar() {
-        let (widths, overflows) = multi_column_widths(120.0, MULTI_COLUMN_GAP, ZH_HEADERS);
+        let (widths, overflows) =
+            multi_column_widths(120.0, MULTI_COLUMN_GAP, ZH_HEADERS, MULTI_FIXED_COLUMNS);
         assert!(overflows);
         assert!(widths[2] >= MULTI_TEXT_MIN && widths[3] >= MULTI_TEXT_MIN);
         assert!(
@@ -4645,7 +4755,8 @@ mod column_tests {
     #[test]
     fn nothing_goes_negative_when_the_panel_is_tiny() {
         for viewport in [0.0f32, 40.0, 120.0, 200.0] {
-            let (widths, _) = multi_column_widths(viewport, MULTI_COLUMN_GAP, ZH_HEADERS);
+            let (widths, _) =
+                multi_column_widths(viewport, MULTI_COLUMN_GAP, ZH_HEADERS, MULTI_FIXED_COLUMNS);
             assert!(
                 widths.iter().all(|width| *width >= 0.0),
                 "{viewport}: {widths:?}"
