@@ -112,13 +112,13 @@ jobs:
           # Strip leading 'v' from tag if present
           version="${version#v}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "archive=xcom-${version}-${{ matrix.target }}${{ matrix.suffix }}.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "archive=xcom-egui-${version}-${{ matrix.target }}${{ matrix.suffix }}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          staging="xcom-${{ steps.artifact.outputs.version }}-${{ matrix.target }}${{ matrix.suffix }}"
+          staging="xcom-egui-${{ steps.artifact.outputs.version }}-${{ matrix.target }}${{ matrix.suffix }}"
           mkdir -p "$staging"
           bin="target/${{ matrix.target }}/release/xcom"
           [ -f "$bin" ] || bin="target/${{ matrix.target }}/release/xcom.exe"
@@ -142,7 +142,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          staging="xcom-${{ steps.artifact.outputs.version }}-${{ matrix.target }}${{ matrix.suffix }}"
+          staging="xcom-egui-${{ steps.artifact.outputs.version }}-${{ matrix.target }}${{ matrix.suffix }}"
           mkdir -p "$staging"
           bin="target/${{ matrix.target }}/release/xcom.exe"
           [ -f "$bin" ] || bin="target/${{ matrix.target }}/release/xcom"
@@ -190,5 +190,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
+          # This branch ships the egui UI; the tag alone would not say so.
+          name: XCOM (egui) ${{ steps.tag.outputs.tag_name }}
           generate_release_notes: true
           files: artifacts/*.tar.gz

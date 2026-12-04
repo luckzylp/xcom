@@ -129,7 +129,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v6
         with:
-          name: xcom-${{ matrix.target }}${{ matrix.suffix }}
+          name: xcom-egui-${{ matrix.target }}${{ matrix.suffix }}
           path: |
             target/${{ matrix.target }}/release/xcom
             target/${{ matrix.target }}/release/xcom.exe
